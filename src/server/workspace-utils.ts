@@ -2,8 +2,13 @@ import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 
-import type { WorkspaceRow } from '@/db/schema'
 import { IS_WINDOWS } from '@/server/platform'
+
+export interface WorkspaceLike {
+  rootPath: string
+  mode: 'sandbox' | 'local'
+  boundPath: string | null
+}
 
 /**
  * workspace 模式相关 helper：
@@ -13,7 +18,7 @@ import { IS_WINDOWS } from '@/server/platform'
  *  - isPathWithin：跨平台路径包含判断（Windows 大小写不敏感）—— 详见 specs/11-platform.md
  */
 
-export function getEffectiveCwd(workspace: WorkspaceRow): string {
+export function getEffectiveCwd(workspace: WorkspaceLike): string {
   if (workspace.mode === 'local' && workspace.boundPath) {
     return workspace.boundPath
   }
@@ -37,14 +42,14 @@ export function isPathWithin(child: string, parent: string): boolean {
  * 把 target（可相对、可绝对）解析为绝对路径，并强制落在 workspace 的 effective cwd 子树内。
  * 越权返回 null（调用方决定怎么响应）。
  */
-export function resolveSafePath(workspace: WorkspaceRow, target: string): string | null {
+export function resolveSafePath(workspace: WorkspaceLike, target: string): string | null {
   const cwd = getEffectiveCwd(workspace)
   const abs = path.isAbsolute(target) ? path.resolve(target) : path.resolve(cwd, target)
   if (!isPathWithin(abs, cwd)) return null
   return abs
 }
 
-export function assertPathWithinWorkspace(workspace: WorkspaceRow, target: string): string {
+export function assertPathWithinWorkspace(workspace: WorkspaceLike, target: string): string {
   const resolved = resolveSafePath(workspace, target)
   if (!resolved) {
     throw new Error(`Path "${target}" is outside workspace`)

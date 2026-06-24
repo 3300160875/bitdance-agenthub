@@ -14,7 +14,7 @@ import { eq } from 'drizzle-orm'
 import { db, schema } from '@/db/client'
 import type { WorkspaceRow } from '@/db/schema'
 
-import { assertPathWithinWorkspace, getEffectiveCwd } from './workspace-utils'
+import { assertPathWithinWorkspace, getEffectiveCwd, type WorkspaceLike } from './workspace-utils'
 
 /**
  * Workspace 文件系统共享 helper。
@@ -44,7 +44,7 @@ export async function getWorkspaceForConversation(
  * 读 workspace 内某个文件，文件不存在返回 null。
  * 用于 fs_write review 模式：拿到 oldContent 给前端 diff viewer。
  */
-export function readIfExists(workspace: WorkspaceRow, target: string): string | null {
+export function readIfExists(workspace: WorkspaceLike, target: string): string | null {
   try {
     const absPath = assertPathWithinWorkspace(workspace, target)
     if (!existsSync(absPath)) return null
@@ -67,7 +67,7 @@ export interface ReadResult {
   truncated: boolean
 }
 
-export function readFileInWorkspace(workspace: WorkspaceRow, target: string): ReadResult {
+export function readFileInWorkspace(workspace: WorkspaceLike, target: string): ReadResult {
   const absPath = assertPathWithinWorkspace(workspace, target)
   const stat = statSync(absPath)
   if (!stat.isFile()) throw new Error(`Not a file: ${target}`)
@@ -98,7 +98,7 @@ export interface WriteResult {
 }
 
 export function writeFileInWorkspace(
-  workspace: WorkspaceRow,
+  workspace: WorkspaceLike,
   target: string,
   content: string,
 ): WriteResult {
@@ -141,7 +141,7 @@ export interface ListResult {
   entries: Array<{ name: string; isDirectory: boolean; size?: number }>
 }
 
-export function listDirInWorkspace(workspace: WorkspaceRow, target: string): ListResult {
+export function listDirInWorkspace(workspace: WorkspaceLike, target: string): ListResult {
   const relPath = target === '' ? '' : target
   const absPath = relPath === '' ? getEffectiveCwd(workspace) : assertPathWithinWorkspace(workspace, target)
 

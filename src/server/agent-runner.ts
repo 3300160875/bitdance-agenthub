@@ -16,6 +16,7 @@ import type {
   StreamEvent,
   TaskResultReport,
   WritableArtifactType,
+  ArtifactRecord,
 } from '@/shared/types'
 import { estimateTokens, getModelLimits } from '@/shared/model-registry'
 
@@ -66,7 +67,9 @@ import {
 import { eventBus } from './event-bus'
 import { newRunId } from './ids'
 import { pendingDispatchPlans, type PlanReviewOutcome } from './pending-dispatch-plans'
+import { runRegistry, type RunWaitOptions } from './run-registry'
 import { getAppSettings } from './settings-service'
+import { createStreamPersister } from './stream-persister'
 import {
   evaluateTaskResultReport,
   isTaskResultReportToolName,
@@ -246,7 +249,6 @@ const MAX_CHILD_TASK_ATTEMPTS = 4
 const DEFAULT_VERIFICATION_TIMEOUT_MS = 5 * 60_000
 const DEFAULT_PREPARE_TIMEOUT_MS = 10 * 60_000
 
-const activeRuns = new Map<string, AbortController>()
 const subAgentRunSemaphore = new Semaphore(MAX_CONCURRENT_SUB_AGENT_RUNS)
 
 function emptyRunExecutionResult(): RunExecutionResult {
@@ -256,21 +258,9 @@ function emptyRunExecutionResult(): RunExecutionResult {
 export const AgentRunner = {
   run(args: RunArgs): { runId: string; promise: Promise<RunResult> } {
     const runId = newRunId()
-    const controller = new AbortController()
-
-    // 级联：父 run abort 时子 run 也 abort
-    if (args.parentSignal) {
-      if (args.parentSignal.aborted) {
-        controller.abort()
-      } else {
-        args.parentSignal.addEventListener('abort', () => controller.abort(), { once: true })
-      }
-    }
-
-    activeRuns.set(runId, controller)
-
-    const promise = executeRun(runId, controller.signal, args).finally(() => {
-      activeRuns.delete(runId)
+    const { promise } = runRegistry.register(runId, {
+      parentSignal: args.parentSignal,
+      execute: (signal) => executeRun(runId, signal, args),
     })
 
     promise.catch((err) => {
@@ -281,10 +271,11 @@ export const AgentRunner = {
   },
 
   abort(runId: string): boolean {
-    const ac = activeRuns.get(runId)
-    if (!ac) return false
-    ac.abort()
-    return true
+    return runRegistry.abort(runId)
+  },
+
+  waitFor(runId: string, options?: RunWaitOptions): Promise<boolean> {
+    return runRegistry.waitFor(runId, options)
   },
 }
 
@@ -1856,9 +1847,7 @@ async function consumeStream(
   runId: string,
   onToolCall?: (event: ToolCallEvent) => ToolCallControl,
 ): Promise<RunExecutionResult> {
-  const partsBuffer = new Map<string, MessagePart[]>()
-  const artifactIds: string[] = []
-  const outputMessageIds: string[] = []
+  const persister = createStreamPersister({ runId, agentId })
   const outputArtifacts: Record<string, string> = {}
   const outputKeyByArtifactId = new Map<string, string>()
   const toolNameByCallId = new Map<string, string>()
@@ -1869,7 +1858,7 @@ async function consumeStream(
     if (event.type === 'message.start') currentMessageId = event.messageId
     if (event.type === 'tool.call') toolNameByCallId.set(event.callId, event.toolName)
 
-    await persistEvent(event, partsBuffer, runId, agentId, outputMessageIds, artifactIds)
+    await persister.persist(event)
     publish(event)
 
     if (event.type === 'artifact.create') {
@@ -1880,15 +1869,8 @@ async function consumeStream(
     // 工具产出的 artifact 自动作为 artifact_ref part 挂到当前 message 末尾，
     // 让用户在聊天流里看到产物卡片而不仅是 tool_result。
     if (event.type === 'artifact.create' && currentMessageId) {
-      const parts = partsBuffer.get(currentMessageId) ?? []
-      const partIndex = parts.length
       const refPart: MessagePart = { type: 'artifact_ref', artifactId: event.artifact.id }
-      parts.push(refPart)
-      partsBuffer.set(currentMessageId, parts)
-      await db
-        .update(schema.messages)
-        .set({ parts })
-        .where(eq(schema.messages.id, currentMessageId))
+      const partIndex = await persister.appendPart(currentMessageId, refPart)
 
       publish({
         type: 'part.start',
@@ -1901,12 +1883,8 @@ async function consumeStream(
     }
 
     if (event.type === 'deploy.status') {
-      const parts = partsBuffer.get(event.messageId) ?? []
-      const partIndex = parts.length
       const deployPart: MessagePart = { type: 'deploy_status', deployment: event.deployment }
-      parts.push(deployPart)
-      partsBuffer.set(event.messageId, parts)
-      await db.update(schema.messages).set({ parts }).where(eq(schema.messages.id, event.messageId))
+      const partIndex = await persister.appendPart(event.messageId, deployPart)
 
       publish({
         type: 'part.start',
@@ -1941,7 +1919,7 @@ async function consumeStream(
             result: control.result,
             isError: control.isError ?? false,
           }
-          await persistEvent(resultEvent, partsBuffer, runId, agentId, outputMessageIds, artifactIds)
+          await persister.persist(resultEvent)
           publish(resultEvent)
         }
 
@@ -1951,7 +1929,7 @@ async function consumeStream(
           timestamp: Date.now(),
           messageId: event.messageId,
         }
-        await persistEvent(endEvent, partsBuffer, runId, agentId, outputMessageIds, artifactIds)
+        await persister.persist(endEvent)
         publish(endEvent)
         currentMessageId = null
         break
@@ -1959,7 +1937,12 @@ async function consumeStream(
     }
   }
 
-  return { artifactIds, outputMessageIds, outputArtifacts, ...(taskReport ? { taskReport } : {}) }
+  return {
+    artifactIds: persister.artifactIds,
+    outputMessageIds: persister.outputMessageIds,
+    outputArtifacts,
+    ...(taskReport ? { taskReport } : {}),
+  }
 }
 
 function readArtifactHandoffResult(result: unknown): { artifactId: string; outputKey: string } | null {
@@ -1968,108 +1951,6 @@ function readArtifactHandoffResult(result: unknown): { artifactId: string; outpu
   if (typeof value.artifactId !== 'string' || typeof value.outputKey !== 'string') return null
   if (!value.outputKey.trim()) return null
   return { artifactId: value.artifactId, outputKey: value.outputKey }
-}
-
-async function persistEvent(
-  event: StreamEvent,
-  partsBuffer: Map<string, MessagePart[]>,
-  runId: string,
-  agentId: string,
-  outputMessageIds: string[],
-  artifactIds: string[],
-): Promise<void> {
-  switch (event.type) {
-    case 'run.usage': {
-      // adapter 报告本次 run 的 token 用量；落到 agent_runs.usage（同 runId）。
-      // 多次 emit 时取最新（adapter 应该只 emit 一次，但 race 保护）。
-      await db
-        .update(schema.agentRuns)
-        .set({ usage: event.usage })
-        .where(eq(schema.agentRuns.id, event.runId))
-      return
-    }
-    case 'message.usage': {
-      // 单条 message 的 usage —— 用于消息卡片上小角标 hover 显示
-      await db
-        .update(schema.messages)
-        .set({ usage: event.usage })
-        .where(eq(schema.messages.id, event.messageId))
-      return
-    }
-    case 'message.start': {
-      partsBuffer.set(event.messageId, [])
-      outputMessageIds.push(event.messageId)
-      await db.insert(schema.messages).values({
-        id: event.messageId,
-        conversationId: event.conversationId,
-        role: 'agent',
-        agentId,
-        parts: [],
-        status: 'streaming',
-        mentionedAgentIds: [],
-        runId,
-        createdAt: event.timestamp,
-      })
-      return
-    }
-    case 'part.start': {
-      const parts = partsBuffer.get(event.messageId) ?? []
-      parts[event.partIndex] = event.part
-      partsBuffer.set(event.messageId, parts)
-      await db.update(schema.messages).set({ parts }).where(eq(schema.messages.id, event.messageId))
-      return
-    }
-    case 'part.delta': {
-      const parts = partsBuffer.get(event.messageId)
-      if (!parts) return
-      const part = parts[event.partIndex]
-      if (!part) return
-      if (event.delta.type === 'text.append' && part.type === 'text') part.content += event.delta.text
-      else if (event.delta.type === 'thinking.append' && part.type === 'thinking')
-        part.content += event.delta.text
-      else if (event.delta.type === 'code.append' && part.type === 'code') part.content += event.delta.text
-      await db.update(schema.messages).set({ parts }).where(eq(schema.messages.id, event.messageId))
-      return
-    }
-    case 'tool.call': {
-      const parts = partsBuffer.get(event.messageId) ?? []
-      parts.push({
-        type: 'tool_use',
-        callId: event.callId,
-        toolName: event.toolName,
-        args: event.args,
-      })
-      partsBuffer.set(event.messageId, parts)
-      await db.update(schema.messages).set({ parts }).where(eq(schema.messages.id, event.messageId))
-      return
-    }
-    case 'tool.result': {
-      const parts = partsBuffer.get(event.messageId) ?? []
-      parts.push({
-        type: 'tool_result',
-        callId: event.callId,
-        result: event.result,
-        isError: event.isError,
-      })
-      partsBuffer.set(event.messageId, parts)
-      await db.update(schema.messages).set({ parts }).where(eq(schema.messages.id, event.messageId))
-      return
-    }
-    case 'message.end': {
-      await db
-        .update(schema.messages)
-        .set({ status: 'complete' })
-        .where(eq(schema.messages.id, event.messageId))
-      partsBuffer.delete(event.messageId)
-      return
-    }
-    case 'artifact.create': {
-      artifactIds.push(event.artifact.id)
-      return
-    }
-    default:
-      return
-  }
 }
 
 // ─── DB / 事件辅助 ─────────────────────────────────────────
@@ -2305,6 +2186,10 @@ async function buildAdapterInput(
   const toolGuidance = buildAgentHubToolGuidance(agent, toolNames, workspace)
   if (toolGuidance) systemPromptWithWorkspace += '\n\n' + toolGuidance
 
+  const conversation = await db.query.conversations.findFirst({
+    where: eq(schema.conversations.id, args.conversationId),
+  })
+
   // Key 优先级：agent.apiKey (per-agent) > app_settings.* (用户全局自填) > adapter 内部 fallback env var
   // 只在 per-agent 字段为空时才注入全局 settings，避免覆盖用户的精细配置
   let effectiveApiKey = agent.apiKey
@@ -2331,10 +2216,7 @@ async function buildAdapterInput(
     // （见 conversation-context.ts:renderOtherAgentAsUser）。在 system prompt 末尾追加一段说明，
     // 让当前 agent 正确解读这套前缀语义、不把别人的话当成自己的输出。先 append 再算预算，
     // 让这段说明的 token 计入 promptEstimate。
-    const conv = await db.query.conversations.findFirst({
-      where: eq(schema.conversations.id, args.conversationId),
-    })
-    if ((conv?.agentIds.length ?? 0) > 1) {
+    if ((conversation?.agentIds.length ?? 0) > 1) {
       systemPromptWithWorkspace += '\n\n' + GROUP_CHAT_SYSTEM_NOTE
     }
 
@@ -2365,6 +2247,13 @@ async function buildAdapterInput(
     runId,
     prompt: effectivePrompt,
     workspacePath: effectiveCwd,
+    workspace: {
+      rootPath: workspace.rootPath,
+      mode: workspace.mode,
+      boundPath: workspace.boundPath,
+    },
+    fsWriteApprovalMode: conversation?.fsWriteApprovalMode ?? 'review',
+    codexPermissionMode: conversation?.codexPermissionMode ?? 'danger-full-access',
     systemPrompt: systemPromptWithWorkspace,
     apiKey: effectiveApiKey,
     apiBaseUrl: effectiveApiBaseUrl,
@@ -2373,6 +2262,7 @@ async function buildAdapterInput(
     disableSessionResume: Boolean(args.overridePrompt) || Boolean(args.disableSessionResume),
     codexPermissionModeOverride: args.codexPermissionModeOverride,
     attachments: attachments.length > 0 ? attachments : undefined,
+    loadArtifact: loadArtifactRecord,
     history: history.length > 0 ? history : undefined,
     customConfig:
       agent.adapterName === 'custom' && agent.modelProvider && agent.modelId
@@ -2381,6 +2271,27 @@ async function buildAdapterInput(
             supportsVision: agent.supportsVision,
           }
         : undefined,
+  }
+}
+
+async function loadArtifactRecord(artifactId: string): Promise<ArtifactRecord | null> {
+  const row = await db.query.artifacts.findFirst({
+    where: eq(schema.artifacts.id, artifactId),
+  })
+  return row ? toArtifactRecord(row) : null
+}
+
+function toArtifactRecord(row: ArtifactRow): ArtifactRecord {
+  return {
+    id: row.id,
+    conversationId: row.conversationId,
+    type: row.type,
+    title: row.title,
+    content: row.content,
+    version: row.version,
+    parentArtifactId: row.parentArtifactId ?? undefined,
+    createdByAgentId: row.createdByAgentId,
+    createdAt: row.createdAt,
   }
 }
 

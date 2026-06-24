@@ -1,6 +1,13 @@
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
 
-import type { AdapterName, CodexPermissionMode, ModelProvider, StreamEvent } from '@/shared/types'
+import type {
+  AdapterName,
+  ArtifactRecord,
+  CodexPermissionMode,
+  ModelProvider,
+  StreamEvent,
+} from '@/shared/types'
+import type { WorkspaceLike } from '@/server/workspace-utils'
 
 /**
  * AgentPlatformAdapter — 屏蔽不同 Agent 平台（Claude Code / Codex / Custom / Mock）
@@ -24,6 +31,15 @@ export interface AdapterInput {
 
   /** 工作目录绝对路径 */
   workspacePath: string
+
+  /** Workspace boundary context prepared by AgentRunner; adapters must not query DB for it. */
+  workspace: WorkspaceLike
+
+  /** Conversation file-write approval mode prepared by AgentRunner. */
+  fsWriteApprovalMode: 'auto' | 'review'
+
+  /** Conversation Codex sandbox mode prepared by AgentRunner. */
+  codexPermissionMode: CodexPermissionMode
 
   /** 系统提示，已注入 `<workspace_info>` 块。所有 adapter 共用。 */
   systemPrompt: string
@@ -59,6 +75,9 @@ export interface AdapterInput {
 
   /** 触发消息的附件（图片 / 文件），adapter 决定是否注入到 LLM content */
   attachments?: AdapterAttachment[]
+
+  /** Artifact lookup prepared by AgentRunner so adapters do not depend on persistence. */
+  loadArtifact?: (artifactId: string) => Promise<ArtifactRecord | null>
 
   /**
    * 跨 run 对话历史（OpenAI ChatMessage 格式），不含当前触发消息。

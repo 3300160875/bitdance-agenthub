@@ -10,9 +10,7 @@ import {
   type ThreadOptions,
   type Usage,
 } from '@openai/codex-sdk'
-import { eq } from 'drizzle-orm'
 
-import { db, schema } from '@/db/client'
 import { getInternalToolToken } from '@/server/internal-tool-auth'
 import { newMessageId, newToolCallId } from '@/server/ids'
 import {
@@ -20,8 +18,9 @@ import {
   isCodexResponsesMissingErrorMessage,
   validateCodexBaseUrl,
 } from '@/shared/codex-compat'
-import type { ArtifactRecord, DeployStatusRecord, StreamEvent } from '@/shared/types'
+import type { DeployStatusRecord, StreamEvent } from '@/shared/types'
 
+import { hasArtifactId, isDeployStatusRecord } from './adapter-guards'
 import {
   buildCodexChildProcessEnv,
   createAdapterEvent,
@@ -51,10 +50,7 @@ export class CodexAdapter implements AgentPlatformAdapter {
       runId: input.runId,
     })
 
-    const conv = await db.query.conversations.findFirst({
-      where: eq(schema.conversations.id, input.conversationId),
-    })
-    const permissionMode = input.codexPermissionModeOverride ?? conv?.codexPermissionMode ?? 'danger-full-access'
+    const permissionMode = input.codexPermissionModeOverride ?? input.codexPermissionMode
     const sandboxMode: SandboxMode = permissionMode
     const approvalPolicy: ApprovalMode = 'never'
 
@@ -143,7 +139,7 @@ export class CodexAdapter implements AgentPlatformAdapter {
           if (event.item.server === 'agenthub' && event.item.tool === 'write_artifact') {
             const artifactId = parseArtifactIdFromCodexMcpResult(event.item.result)
             if (artifactId) {
-              const artifact = await loadArtifactRecord(artifactId)
+              const artifact = await input.loadArtifact?.(artifactId)
               if (artifact) {
                 yield baseEvent({
                   type: 'artifact.create' as const,
@@ -215,24 +211,6 @@ function getAgentHubInternalBaseUrl(): string {
 
 function getCodexMcpBridgePath(): string {
   return path.join(/* turbopackIgnore: true */ process.cwd(), 'scripts', 'agenthub-codex-mcp.mjs')
-}
-
-async function loadArtifactRecord(artifactId: string): Promise<ArtifactRecord | null> {
-  const row = await db.query.artifacts.findFirst({
-    where: eq(schema.artifacts.id, artifactId),
-  })
-  if (!row) return null
-  return {
-    id: row.id,
-    conversationId: row.conversationId,
-    type: row.type,
-    title: row.title,
-    content: row.content,
-    version: row.version,
-    parentArtifactId: row.parentArtifactId ?? undefined,
-    createdByAgentId: row.createdByAgentId,
-    createdAt: row.createdAt,
-  }
 }
 
 function normalizeCodexError(err: unknown): Error {
@@ -521,33 +499,6 @@ function parseCodexMcpJsonResult(result: unknown): unknown {
     }
   }
   return null
-}
-
-function hasArtifactId(value: unknown): value is { artifactId: string } {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'artifactId' in value &&
-    typeof (value as { artifactId: unknown }).artifactId === 'string'
-  )
-}
-
-function isDeployStatusRecord(value: unknown): value is DeployStatusRecord {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'id' in value &&
-    typeof (value as { id: unknown }).id === 'string' &&
-    'artifactId' in value &&
-    typeof (value as { artifactId: unknown }).artifactId === 'string' &&
-    'previewPath' in value &&
-    typeof (value as { previewPath: unknown }).previewPath === 'string' &&
-    'status' in value &&
-    ((value as { status: unknown }).status === 'ready' ||
-      (value as { status: unknown }).status === 'failed') &&
-    'createdAt' in value &&
-    typeof (value as { createdAt: unknown }).createdAt === 'number'
-  )
 }
 
 function safeToolSegment(value: string): string {

@@ -5,8 +5,9 @@ import OpenAI from 'openai'
 import { newMessageId } from '@/server/ids'
 import { toolRegistry } from '@/server/tools/registry'
 import type { ToolContext } from '@/server/tools/types'
-import type { DeployStatusRecord, ModelProvider, StreamEvent } from '@/shared/types'
+import type { ModelProvider, StreamEvent } from '@/shared/types'
 
+import { hasArtifactId, isDeployStatusRecord } from './adapter-guards'
 import { resolveCustomProviderClientConfig } from './custom-provider-client'
 import type { AdapterAttachment, AdapterInput, AgentPlatformAdapter } from './types'
 
@@ -280,11 +281,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         // artifact.create 事件，让上层 AgentRunner 注入 artifact_ref part。
         if (tc.name === 'write_artifact' && result.ok && hasArtifactId(value)) {
           const artifactId = (value as { artifactId: string }).artifactId
-          const { db, schema } = await import('@/db/client')
-          const { eq } = await import('drizzle-orm')
-          const artifact = await db.query.artifacts.findFirst({
-            where: eq(schema.artifacts.id, artifactId),
-          })
+          const artifact = await input.loadArtifact?.(artifactId)
           if (artifact) {
             yield baseEvent(input, {
               type: 'artifact.create',
@@ -372,33 +369,6 @@ function toApiTool(t: {
       parameters: t.parameters,
     },
   }
-}
-
-function hasArtifactId(value: unknown): value is { artifactId: string } {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'artifactId' in value &&
-    typeof (value as { artifactId: unknown }).artifactId === 'string'
-  )
-}
-
-function isDeployStatusRecord(value: unknown): value is DeployStatusRecord {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'id' in value &&
-    typeof (value as { id: unknown }).id === 'string' &&
-    'artifactId' in value &&
-    typeof (value as { artifactId: unknown }).artifactId === 'string' &&
-    'previewPath' in value &&
-    typeof (value as { previewPath: unknown }).previewPath === 'string' &&
-    'status' in value &&
-    ((value as { status: unknown }).status === 'ready' ||
-      (value as { status: unknown }).status === 'failed') &&
-    'createdAt' in value &&
-    typeof (value as { createdAt: unknown }).createdAt === 'number'
-  )
 }
 
 /**

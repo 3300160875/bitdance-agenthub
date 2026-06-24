@@ -925,9 +925,9 @@ export async function withdrawLatestUserMessage(
   })
   if (runsToAbort.length > 0) {
     const { AgentRunner } = await getAgentRunner()
-    for (const r of runsToAbort) AgentRunner.abort(r.id)
-    // 让 finalize 跑完，把 emitErrorVisualisation 的 msg_err_* 也落进时间窗
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    const abortedRunIds = runsToAbort.filter((r) => AgentRunner.abort(r.id)).map((r) => r.id)
+    // 等待 active run 的 finalize 跑完，把 emitErrorVisualisation 的 msg_err_* 也落进时间窗。
+    await Promise.all(abortedRunIds.map((id) => AgentRunner.waitFor(id, { timeoutMs: 3_000 })))
   }
 
   // 撤回会让 SDK session 中保存的「user msg → agent reply」对儿和 DB 不一致；清掉重来
@@ -1030,8 +1030,8 @@ export async function regenerateLatestResponse(
   })
   if (runsToAbort.length > 0) {
     const { AgentRunner } = await getAgentRunner()
-    for (const r of runsToAbort) AgentRunner.abort(r.id)
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    const abortedRunIds = runsToAbort.filter((r) => AgentRunner.abort(r.id)).map((r) => r.id)
+    await Promise.all(abortedRunIds.map((id) => AgentRunner.waitFor(id, { timeoutMs: 3_000 })))
   }
 
   // 重新生成等价于「让 agent 对同一个 user msg 重新作答」，SDK session 里那个旧 reply 要扔；清掉重新开 session

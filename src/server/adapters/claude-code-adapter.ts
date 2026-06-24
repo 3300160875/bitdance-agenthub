@@ -5,12 +5,9 @@ import {
   tool,
   type Options,
 } from '@anthropic-ai/claude-agent-sdk'
-import { eq } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { classifyBashApproval, waitForBashApproval } from '@/server/bash-command-approval'
-import { db, schema } from '@/db/client'
-import type { WorkspaceRow } from '@/db/schema'
 import { readIfExists } from '@/server/fs-service'
 import { newMessageId, newToolCallId } from '@/server/ids'
 import { pendingWrites } from '@/server/pending-writes'
@@ -22,6 +19,7 @@ import type { ToolContext } from '@/server/tools/types'
 import { assertPathWithinWorkspace, getEffectiveCwd } from '@/server/workspace-utils'
 import type { DeployStatusRecord, StreamEvent } from '@/shared/types'
 
+import { hasArtifactId, isDeployStatusRecord, parseJsonTextBlockContent } from './adapter-guards'
 import { buildChildProcessEnv, createAdapterEvent } from './adapter-utils'
 import { claudeCodeSessions } from './session-store'
 import type { AdapterInput, AgentPlatformAdapter } from './types'
@@ -71,17 +69,8 @@ export class ClaudeCodeAdapter implements AgentPlatformAdapter {
       runId: input.runId,
     }) as StreamEvent
 
-    // 取 workspace + 审批模式（用于 canUseTool）
-    const workspace = await db.query.workspaces.findFirst({
-      where: eq(schema.workspaces.conversationId, input.conversationId),
-    })
-    if (!workspace) {
-      throw new Error(`Workspace not found for conversation ${input.conversationId}`)
-    }
-    const conv = await db.query.conversations.findFirst({
-      where: eq(schema.conversations.id, input.conversationId),
-    })
-    const approvalMode = conv?.fsWriteApprovalMode ?? 'review'
+    const workspace = input.workspace
+    const approvalMode = input.fsWriteApprovalMode
 
     const controller = new AbortController()
     const onAbort = () => controller.abort()
@@ -442,9 +431,7 @@ export class ClaudeCodeAdapter implements AgentPlatformAdapter {
               ) {
                 const artifactId = parseArtifactIdFromMcpResult(block.content)
                 if (artifactId) {
-                  const row = await db.query.artifacts.findFirst({
-                    where: eq(schema.artifacts.id, artifactId),
-                  })
+                  const row = await input.loadArtifact?.(artifactId)
                   if (row) {
                     yield baseEvent({
                       type: 'artifact.create' as const,
@@ -561,63 +548,13 @@ export class ClaudeCodeAdapter implements AgentPlatformAdapter {
 function parseArtifactIdFromMcpResult(content: unknown): string | null {
   // MCP tool_result.content 可能是字符串 / 数组 of {type:'text', text} / object
   // 我们在 handler 里返回的是 [{type:'text', text: JSON.stringify(value)}]
-  const tryParse = (s: string): string | null => {
-    try {
-      const obj = JSON.parse(s) as { artifactId?: unknown }
-      return typeof obj.artifactId === 'string' ? obj.artifactId : null
-    } catch {
-      return null
-    }
-  }
-  if (typeof content === 'string') return tryParse(content)
-  if (Array.isArray(content)) {
-    for (const blk of content) {
-      if (blk && typeof blk === 'object' && 'text' in blk && typeof (blk as { text: unknown }).text === 'string') {
-        const r = tryParse((blk as { text: string }).text)
-        if (r) return r
-      }
-    }
-  }
-  return null
+  const parsed = parseJsonTextBlockContent(content)
+  return hasArtifactId(parsed) ? parsed.artifactId : null
 }
 
 function parseDeploymentFromMcpResult(content: unknown): DeployStatusRecord | null {
-  const tryParse = (s: string): DeployStatusRecord | null => {
-    try {
-      const obj = JSON.parse(s) as unknown
-      return isDeployStatusRecord(obj) ? obj : null
-    } catch {
-      return null
-    }
-  }
-  if (typeof content === 'string') return tryParse(content)
-  if (Array.isArray(content)) {
-    for (const blk of content) {
-      if (blk && typeof blk === 'object' && 'text' in blk && typeof (blk as { text: unknown }).text === 'string') {
-        const r = tryParse((blk as { text: string }).text)
-        if (r) return r
-      }
-    }
-  }
-  return null
-}
-
-function isDeployStatusRecord(value: unknown): value is DeployStatusRecord {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'id' in value &&
-    typeof (value as { id: unknown }).id === 'string' &&
-    'artifactId' in value &&
-    typeof (value as { artifactId: unknown }).artifactId === 'string' &&
-    'previewPath' in value &&
-    typeof (value as { previewPath: unknown }).previewPath === 'string' &&
-    'status' in value &&
-    ((value as { status: unknown }).status === 'ready' ||
-      (value as { status: unknown }).status === 'failed') &&
-    'createdAt' in value &&
-    typeof (value as { createdAt: unknown }).createdAt === 'number'
-  )
+  const parsed = parseJsonTextBlockContent(content)
+  return isDeployStatusRecord(parsed) ? parsed : null
 }
 
 function buildSdkEnv(
@@ -640,7 +577,7 @@ function buildSdkEnv(
 }
 
 interface PermissionCtx {
-  workspace: WorkspaceRow
+  workspace: AdapterInput['workspace']
   approvalMode: 'auto' | 'review'
   input: AdapterInput
   signal: AbortSignal
