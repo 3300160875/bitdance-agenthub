@@ -43,6 +43,7 @@ import {
   fetchMessages,
   reviseDispatchPlan,
   sendMessage as sendMessageAPI,
+  setCodexPermissionMode,
   setFsWriteApprovalMode,
   uploadAttachment as uploadAttachmentAPI,
 } from '@/lib/api'
@@ -233,6 +234,41 @@ function downloadMarkdownFile(title: string, content: string): void {
 function safeFileName(value: string): string {
   const cleaned = value.replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim()
   return (cleaned || 'conversation').slice(0, 80)
+}
+
+function getPastedImageFiles(data: DataTransfer): File[] {
+  const files: File[] = []
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
+
+  Array.from(data.items).forEach((item, index) => {
+    if (item.kind !== 'file' || !item.type.startsWith('image/')) return
+    const file = item.getAsFile()
+    if (!file) return
+    const ext = imageMimeToExt(file.type)
+    const fileName =
+      file.name && file.name !== 'image.png'
+        ? file.name
+        : `pasted-image-${timestamp}${index > 0 ? `-${index + 1}` : ''}${ext}`
+    files.push(new File([file], fileName, { type: file.type, lastModified: Date.now() }))
+  })
+
+  return files
+}
+
+function imageMimeToExt(mime: string): string {
+  switch (mime) {
+    case 'image/jpeg':
+      return '.jpg'
+    case 'image/gif':
+      return '.gif'
+    case 'image/webp':
+      return '.webp'
+    case 'image/svg+xml':
+      return '.svg'
+    case 'image/png':
+    default:
+      return '.png'
+  }
 }
 
 export function MessageInput({ conversationId }: { conversationId: string }) {
@@ -471,9 +507,9 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
     removePendingAttachment(conversationId, id)
   }
 
-  const handleFileSelect = async (files: FileList | null) => {
-    if (!files || files.length === 0) return
-    const list = Array.from(files)
+  const uploadFiles = async (files: File[]) => {
+    if (files.length === 0) return
+    const list = files
     const placeholders = list.map((f) => ({ tempId: nanoid(), name: f.name }))
     setUploading((prev) => [...prev, ...placeholders])
 
@@ -490,6 +526,19 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
         }
       }),
     )
+  }
+
+  const handleFileSelect = async (files: FileList | null) => {
+    if (!files || files.length === 0) return
+    await uploadFiles(Array.from(files))
+  }
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (composerLocked || planReview) return
+    const files = getPastedImageFiles(e.clipboardData)
+    if (files.length === 0) return
+    e.preventDefault()
+    void uploadFiles(files)
   }
 
   const clearSlashCommandInput = () => {
@@ -757,6 +806,9 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
   }
 
   const approvalMode = conversation?.fsWriteApprovalMode ?? 'review'
+  const codexPermissionMode = conversation?.codexPermissionMode ?? 'danger-full-access'
+  const hasCodexAgent =
+    conversation?.agentIds.some((id) => agents[id]?.adapterName === 'codex') ?? false
   const toggleApprovalMode = async () => {
     if (modeBusy || !conversation) return
     const nextMode = approvalMode === 'review' ? 'auto' : 'review'
@@ -766,6 +818,24 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
       upsertConversation(updated)
     } catch (err) {
       console.error('[MessageInput] toggle approval mode failed', err)
+    } finally {
+      setModeBusy(false)
+    }
+  }
+  const toggleCodexPermissionMode = async () => {
+    if (modeBusy || !conversation) return
+    const nextMode =
+      codexPermissionMode === 'read-only'
+        ? 'workspace-write'
+        : codexPermissionMode === 'workspace-write'
+          ? 'danger-full-access'
+          : 'read-only'
+    setModeBusy(true)
+    try {
+      const updated = await setCodexPermissionMode(conversationId, nextMode)
+      upsertConversation(updated)
+    } catch (err) {
+      console.error('[MessageInput] toggle codex permission mode failed', err)
     } finally {
       setModeBusy(false)
     }
@@ -947,6 +1017,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
           data-testid="composer-input"
           value={content}
           onChange={handleChange}
+          onPaste={handlePaste}
           onSelect={handleSelect}
           onKeyDown={handleKeyDown}
           placeholder={
@@ -981,7 +1052,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
             variant="ghost"
             onClick={() => fileInputRef.current?.click()}
             disabled={isRunning}
-            title="附件 / 图片"
+            title="附件 / 图片（也支持直接粘贴截图）"
           >
             <Paperclip className="size-4" />
           </Button>
@@ -1009,6 +1080,35 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
               <Zap className="size-4" />
             )}
           </Button>
+          {hasCodexAgent && (
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              onClick={() => void toggleCodexPermissionMode()}
+              disabled={modeBusy}
+              title={
+                codexPermissionMode === 'read-only'
+                  ? 'Codex 只读模式（点击切到工作区写入）'
+                  : codexPermissionMode === 'workspace-write'
+                    ? 'Codex 工作区写入模式（点击切到最大权限 ⚠）'
+                    : '⚠ Codex 最大权限 · danger-full-access（点击切回只读）'
+              }
+              className={cn(
+                codexPermissionMode === 'read-only'
+                  ? 'text-muted-foreground hover:text-foreground'
+                  : codexPermissionMode === 'workspace-write'
+                    ? 'text-sky-600 hover:text-sky-700 dark:text-sky-400'
+                    : 'text-[#FE3B25] hover:text-[#FE3B25] dark:text-[#FE3B25]',
+              )}
+            >
+              {codexPermissionMode === 'danger-full-access' ? (
+                <Zap className="size-4" />
+              ) : (
+                <Bot className="size-4" />
+              )}
+            </Button>
+          )}
         </div>
         {composerLocked ? (
           <Button

@@ -25,12 +25,14 @@ import type { ArtifactRecord, DeployStatusRecord, StreamEvent } from '@/shared/t
 import {
   buildCodexChildProcessEnv,
   createAdapterEvent,
+  getCodexHomeDir,
+  hasCodexLoginState,
   isAbortLikeError,
 } from './adapter-utils'
 import { adapterSessionKey, codexSessions } from './session-store'
 import type { AdapterInput, AgentPlatformAdapter } from './types'
 
-const DEFAULT_MODEL = 'gpt-5-codex'
+const DEFAULT_MODEL_LABEL = 'sdk-default'
 
 export class CodexAdapter implements AgentPlatformAdapter {
   readonly name = 'codex' as const
@@ -52,11 +54,18 @@ export class CodexAdapter implements AgentPlatformAdapter {
     const conv = await db.query.conversations.findFirst({
       where: eq(schema.conversations.id, input.conversationId),
     })
-    const approvalMode = conv?.fsWriteApprovalMode ?? 'review'
-    const sandboxMode: SandboxMode = approvalMode === 'auto' ? 'workspace-write' : 'read-only'
+    const permissionMode = input.codexPermissionModeOverride ?? conv?.codexPermissionMode ?? 'danger-full-access'
+    const sandboxMode: SandboxMode = permissionMode
     const approvalPolicy: ApprovalMode = 'never'
 
     const codexEnv = buildCodexChildProcessEnv()
+    if (!input.apiKey && !hasCodexLoginState(codexEnv.CODEX_HOME ?? getCodexHomeDir())) {
+      throw new Error(
+        `Codex login state not found in ${codexEnv.CODEX_HOME ?? getCodexHomeDir()}. ` +
+          'Import your local ~/.codex credentials into AgentHub or run codex login with this CODEX_HOME. ' +
+          'If you want API-key mode, set apiKey explicitly on the Codex agent.',
+      )
+    }
     const codex = new Codex({
       apiKey: input.apiKey ?? undefined,
       baseUrl: input.apiBaseUrl ?? undefined,
@@ -74,16 +83,16 @@ export class CodexAdapter implements AgentPlatformAdapter {
     })
 
     const sessionKey = adapterSessionKey(input.conversationId, input.agentId)
-    const previousThreadId = codexSessions.get(sessionKey)
+    const previousThreadId = input.disableSessionResume ? undefined : codexSessions.get(sessionKey)
     const threadOptions: ThreadOptions = {
       workingDirectory: input.workspacePath,
       skipGitRepoCheck: true,
-      model: input.modelId ?? DEFAULT_MODEL,
       sandboxMode,
       approvalPolicy,
-      networkAccessEnabled: false,
+      networkAccessEnabled: permissionMode === 'danger-full-access',
       webSearchMode: 'disabled',
     }
+    if (input.modelId) threadOptions.model = input.modelId
     const thread = previousThreadId
       ? codex.resumeThread(previousThreadId, threadOptions)
       : codex.startThread(threadOptions)
@@ -96,7 +105,7 @@ export class CodexAdapter implements AgentPlatformAdapter {
       const { events } = await thread.runStreamed(buildCodexInput(input), { signal })
       for await (const event of events) {
         if (event.type === 'thread.started') {
-          codexSessions.set(sessionKey, event.thread_id)
+          if (!input.disableSessionResume) codexSessions.set(sessionKey, event.thread_id)
           continue
         }
         if (event.type === 'turn.failed') {
@@ -114,7 +123,7 @@ export class CodexAdapter implements AgentPlatformAdapter {
           yield baseEvent({
             type: 'run.usage' as const,
             runId: input.runId,
-            usage: toRunUsage(event.usage, input.modelId ?? DEFAULT_MODEL),
+            usage: toRunUsage(event.usage, input.modelId ?? DEFAULT_MODEL_LABEL),
           })
           continue
         }
@@ -192,7 +201,12 @@ function buildCodexMcpEnv(
     AGENTHUB_CONVERSATION_ID: input.conversationId,
     AGENTHUB_AGENT_ID: input.agentId,
     AGENTHUB_RUN_ID: input.runId,
+    AGENTHUB_ALLOWED_TOOLS: buildAllowedMcpTools(input.toolNames),
   }
+}
+
+function buildAllowedMcpTools(toolNames: string[]): string {
+  return Array.from(new Set([...toolNames, 'report_task_result'])).join(',')
 }
 
 function getAgentHubInternalBaseUrl(): string {

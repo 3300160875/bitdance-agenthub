@@ -6,7 +6,7 @@
   "scripts": {
     "sqlite:ensure:node": "node scripts/ensure-node-sqlite.mjs",
     "sqlite:ensure:electron": "node scripts/ensure-electron-sqlite.mjs",
-    "dev": "pnpm sqlite:ensure:node && node node_modules/next/dist/bin/next dev",
+    "dev": "pnpm sqlite:ensure:node && AGENTHUB_INTERNAL_BASE_URL=${AGENTHUB_INTERNAL_BASE_URL:-http://127.0.0.1:${PORT:-3000}} node node_modules/next/dist/bin/next dev -p ${PORT:-3000}",
     "build": "pnpm sqlite:ensure:electron && node scripts/run-electron-node.mjs node_modules/next/dist/bin/next build",
     "start": "pnpm sqlite:ensure:electron && node scripts/run-electron-node.mjs node_modules/next/dist/bin/next start",
     "lint": "eslint",

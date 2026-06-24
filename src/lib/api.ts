@@ -9,6 +9,7 @@ import type {
 } from '@/db/schema'
 import type {
   AskUserAnswer,
+  CodexPermissionMode,
   DeployCandidateRecord,
   DeployStatusRecord,
   PendingBashCommand,
@@ -205,6 +206,20 @@ export async function setFsWriteApprovalMode(
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fsWriteApprovalMode: mode }),
+    }),
+  )
+  return conversation
+}
+
+export async function setCodexPermissionMode(
+  conversationId: string,
+  mode: CodexPermissionMode,
+): Promise<ConversationWithMeta> {
+  const { conversation } = await json<{ conversation: ConversationWithMeta }>(
+    fetch(`/api/conversations/${conversationId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ codexPermissionMode: mode }),
     }),
   )
   return conversation
@@ -519,9 +534,27 @@ export interface RegenerateResult extends WithdrawResult {
   runIds: string[]
 }
 
+export interface RetryFailedTaskResult {
+  message: MessageRow
+  runIds: string[]
+}
+
 export async function regenerateLastResponse(conversationId: string): Promise<RegenerateResult> {
   return json<RegenerateResult>(
     fetch(`/api/conversations/${conversationId}/regenerate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId }),
+    }),
+  )
+}
+
+export async function retryFailedTaskMessage(
+  messageId: string,
+  conversationId: string,
+): Promise<RetryFailedTaskResult> {
+  return json<RetryFailedTaskResult>(
+    fetch(`/api/messages/${messageId}/retry-failed-task`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ conversationId }),
@@ -806,4 +839,24 @@ export async function regenerateMobileDeviceToken(): Promise<AppSettingsRow> {
     fetch('/api/settings/mobile-token', { method: 'POST' }),
   )
   return settings
+}
+
+export interface CodexAuthStatus {
+  codexHome: string
+  sourceHome: string
+  hasLoginState: boolean
+  sourceHasLoginState: boolean
+  importedFiles: string[]
+}
+
+export async function fetchCodexAuthStatus(): Promise<CodexAuthStatus> {
+  const { status } = await json<{ status: CodexAuthStatus }>(fetch('/api/settings/codex-auth'))
+  return status
+}
+
+export async function importLocalCodexAuth(): Promise<CodexAuthStatus> {
+  const { status } = await json<{ status: CodexAuthStatus }>(
+    fetch('/api/settings/codex-auth', { method: 'POST' }),
+  )
+  return status
 }

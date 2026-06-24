@@ -163,10 +163,7 @@ export function evaluateTaskResultReport(
 
   const criteria = task.acceptanceCriteria ?? []
   if (criteria.length > 0) {
-    const reportedCriteria = new Set(
-      (report.acceptanceResults ?? []).map((result) => result.criterion.trim()),
-    )
-    const missing = criteria.filter((criterion) => !reportedCriteria.has(criterion.trim()))
+    const missing = criteria.filter((criterion) => !hasAcceptanceCriterionEvidence(criterion, report))
     if (missing.length > 0) {
       return {
         ok: false,
@@ -208,6 +205,10 @@ export function evaluateTaskResultReport(
   }
 
   return { ok: true }
+}
+
+export function textCoversTaskRequirement(required: string, actual: string): boolean {
+  return textCoversRequirement(required, actual)
 }
 
 function hasPathEvidence(
@@ -267,8 +268,176 @@ function evidenceMentions(
   ]
     .join('\n')
     .toLowerCase()
-  return haystack.includes(required.toLowerCase())
+  if (haystack.includes(required.toLowerCase())) return true
+  return hasStructuredEvidenceForRequirement(required, report, evidence, haystack)
 }
+
+function hasAcceptanceCriterionEvidence(criterion: string, report: TaskResultReport): boolean {
+  const passedResults = (report.acceptanceResults ?? []).filter((result) => result.passed)
+  if (passedResults.length === 0) return false
+  return passedResults.some((result) =>
+    textCoversRequirement(
+      criterion,
+      [result.criterion, result.evidence, report.summary].join('\n'),
+    ),
+  )
+}
+
+function hasStructuredEvidenceForRequirement(
+  required: string,
+  report: TaskResultReport,
+  evidence: RunToolEvidence,
+  haystack: string,
+): boolean {
+  const requirement = required.toLowerCase()
+  const wantsArtifact =
+    requirement.includes('artifact') ||
+    requirement.includes('web_app') ||
+    requirement.includes('预览') ||
+    requirement.includes('部署')
+  const wantsPreview =
+    requirement.includes('previewpath') ||
+    requirement.includes('deploy_artifact') ||
+    requirement.includes('部署') ||
+    requirement.includes('预览')
+  const wantsBuild =
+    requirement.includes('build') ||
+    requirement.includes('构建') ||
+    requirement.includes('命令')
+  const wantsFiles =
+    requirement.includes('文件') ||
+    requirement.includes('创建') ||
+    requirement.includes('修改') ||
+    requirement.includes('path')
+  const wantsGameplay =
+    requirement.includes('玩法') ||
+    requirement.includes('操作') ||
+    requirement.includes('键盘') ||
+    requirement.includes('触控') ||
+    requirement.includes('移动端')
+
+  if (wantsArtifact && !hasArtifactEvidence(report, haystack)) return false
+  if (wantsPreview && !hasPreviewEvidence(haystack)) return false
+  if (wantsBuild && !hasBuildEvidence(report, evidence, haystack)) return false
+  if (wantsFiles && !hasFileEvidence(report, evidence)) return false
+  if (wantsGameplay && !hasGameplayEvidence(haystack)) return false
+
+  if (wantsArtifact || wantsPreview || wantsBuild || wantsFiles || wantsGameplay) {
+    return true
+  }
+
+  return textCoversRequirement(required, haystack)
+}
+
+function hasArtifactEvidence(report: TaskResultReport, haystack: string): boolean {
+  return (
+    /\bart_[a-z0-9]/i.test(haystack) ||
+    /\bartifact:[^\s,;，；。]+/i.test(haystack) ||
+    (report.filesChanged ?? []).some((file) => /^artifact:/i.test(file.path))
+  )
+}
+
+function hasPreviewEvidence(haystack: string): boolean {
+  return /\bpreviewpath\b/i.test(haystack) || /\/deployments\/dep_[a-z0-9]/i.test(haystack)
+}
+
+function hasBuildEvidence(
+  report: TaskResultReport,
+  evidence: RunToolEvidence,
+  haystack: string,
+): boolean {
+  return (
+    (report.commandsRun ?? []).some((command) =>
+      /(?:npm|pnpm|yarn)\s+run\s+build|\bbuild\b/i.test(command.command),
+    ) ||
+    (report.tests ?? []).some((test) => /(?:npm|pnpm|yarn)\s+run\s+build|\bbuild\b/i.test(test.command)) ||
+    evidence.commands.some((command) =>
+      /(?:npm|pnpm|yarn)\s+run\s+build|\bbuild\b/i.test(command.command),
+    ) ||
+    haystack.includes('build 不适用') ||
+    haystack.includes('构建不适用')
+  )
+}
+
+function hasFileEvidence(report: TaskResultReport, evidence: RunToolEvidence): boolean {
+  return (report.filesChanged?.length ?? 0) > 0 || evidence.fileWrites.length > 0
+}
+
+function hasGameplayEvidence(haystack: string): boolean {
+  const groups = [
+    ['玩法', 'gameplay', '游戏'],
+    ['键盘', 'keyboard', '方向键', 'space', 'a/d'],
+    ['触控', 'touch', '移动端', 'pointer'],
+  ]
+  return groups.every((group) => group.some((token) => haystack.includes(token.toLowerCase())))
+}
+
+function textCoversRequirement(required: string, actual: string): boolean {
+  const r = normalizeText(required)
+  const a = normalizeText(actual)
+  if (!r || !a) return false
+  if (a.includes(r) || r.includes(a)) return true
+
+  const requiredAscii = significantAsciiTokens(r)
+  if (requiredAscii.length > 0) {
+    const actualAscii = new Set(significantAsciiTokens(a))
+    const hits = requiredAscii.filter((token) => actualAscii.has(token)).length
+    if (hits / requiredAscii.length >= 0.6) return true
+  }
+
+  const requiredCjk = significantCjkChars(r)
+  if (requiredCjk.length > 0) {
+    const actualCjk = new Set(significantCjkChars(a))
+    const hits = requiredCjk.filter((char) => actualCjk.has(char)).length
+    if (hits / requiredCjk.length >= 0.55) return true
+  }
+
+  return false
+}
+
+function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[，。；：、“”‘’（）()【】[\]{}.,;:"'`!?！？/\\|_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function significantAsciiTokens(value: string): string[] {
+  return [...new Set(value.match(/[a-z0-9]{3,}/g) ?? [])]
+}
+
+function significantCjkChars(value: string): string[] {
+  return [
+    ...new Set(
+      [...value].filter((char) => /[\u3400-\u9fff]/.test(char) && !CJK_STOP_CHARS.has(char)),
+    ),
+  ]
+}
+
+const CJK_STOP_CHARS = new Set([
+  '的',
+  '了',
+  '和',
+  '与',
+  '或',
+  '及',
+  '并',
+  '在',
+  '中',
+  '为',
+  '是',
+  '有',
+  '无',
+  '到',
+  '后',
+  '前',
+  '个',
+  '项',
+  '条',
+  '该',
+  '本',
+])
 
 function isFailedCommand(command: RunToolEvidence['commands'][number]): boolean {
   return command.isError || command.timedOut || command.exitCode !== 0

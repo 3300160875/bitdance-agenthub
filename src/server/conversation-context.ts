@@ -108,8 +108,11 @@ export async function buildHistoryFor(
   for (const m of pinned) byId.set(m.id, m)
   const merged = Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt)
 
+  const parentMessages = await loadReferencedParentMessages(conversationId, merged)
+  const parentById = new Map(parentMessages.map((m) => [m.id, m]))
+
   // 批量取 artifact title 给 artifact_ref 折叠用
-  const artifactIds = collectArtifactIds(merged)
+  const artifactIds = collectArtifactIds([...merged, ...parentMessages])
   const artifactTitles = await loadArtifactTitles(artifactIds)
 
   // 先序列化全量，再按 token 预算从老往新丢非 pinned 项
@@ -132,7 +135,13 @@ export async function buildHistoryFor(
     })
   }
   for (const msg of merged) {
-    const serialized = serializeMessage(msg, agentId, artifactTitles, agentNames)
+    const serialized = serializeMessage(
+      msg,
+      agentId,
+      artifactTitles,
+      agentNames,
+      parentById.get(msg.parentMessageId ?? ''),
+    )
     if (!serialized) continue
     const tokens = serialized.reduce((sum, m) => sum + estimateChatMessageTokens(m), 0)
     items.push({ msgId: msg.id, isPinned: pinnedIdSet.has(msg.id), serialized, tokens })
@@ -187,11 +196,17 @@ function serializeMessage(
   currentAgentId: string,
   artifactTitles: Map<string, string>,
   agentNames: Map<string, string>,
+  parentMessage?: MessageRow,
 ): ChatCompletionMessageParam[] | null {
   if (msg.role === 'system') return null // system prompt 由 agent-runner 注入，不进 history
 
   if (msg.role === 'user') {
-    const content = renderUserParts(msg.parts)
+    const content = renderUserMessageWithQuoteForModel(
+      msg,
+      parentMessage,
+      artifactTitles,
+      agentNames,
+    )
     if (!content) return null
     return [{ role: 'user', content }]
   }
@@ -210,6 +225,40 @@ function serializeMessage(
   }
 
   return null
+}
+
+export function renderUserMessageWithQuoteForModel(
+  msg: MessageRow,
+  parentMessage: MessageRow | undefined,
+  artifactTitles: Map<string, string>,
+  agentNames: Map<string, string>,
+): string {
+  const content = renderUserParts(msg.parts)
+  if (!parentMessage) return content
+
+  const quoted = renderQuotedMessageForModel(parentMessage, artifactTitles, agentNames)
+  return [quoted, content].filter(Boolean).join('\n\n').trim()
+}
+
+export function renderQuotedMessageForModel(
+  msg: MessageRow,
+  artifactTitles: Map<string, string>,
+  agentNames: Map<string, string>,
+): string {
+  const author =
+    msg.role === 'user'
+      ? 'User'
+      : msg.agentId
+        ? (agentNames.get(msg.agentId) ?? `Agent ${msg.agentId}`)
+        : 'Agent'
+  const body =
+    msg.role === 'user' ? renderUserParts(msg.parts) : renderAgentPublicText(msg.parts, artifactTitles)
+  const text = body || '[引用消息没有可读公开文本]'
+  return [
+    `<quoted_message id="${escapeXmlAttr(msg.id)}" role="${escapeXmlAttr(msg.role)}" author="${escapeXmlAttr(author)}">`,
+    escapeXmlText(text),
+    '</quoted_message>',
+  ].join('\n')
 }
 
 function renderUserParts(parts: MessagePart[]): string {
@@ -301,7 +350,7 @@ function formatDeploymentSourceLabel(deployment: DeployStatusRecord): string {
 
 // ─── 批量取 artifact title ───────────────────────────────
 
-function collectArtifactIds(messages: MessageRow[]): string[] {
+export function collectArtifactIds(messages: MessageRow[]): string[] {
   const ids = new Set<string>()
   for (const m of messages) {
     if (m.role !== 'agent') continue
@@ -312,7 +361,7 @@ function collectArtifactIds(messages: MessageRow[]): string[] {
   return Array.from(ids)
 }
 
-async function loadArtifactTitles(ids: string[]): Promise<Map<string, string>> {
+export async function loadArtifactTitles(ids: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>()
   if (ids.length === 0) return out
   const rows = await db
@@ -323,4 +372,36 @@ async function loadArtifactTitles(ids: string[]): Promise<Map<string, string>> {
     out.set(r.id, r.title)
   }
   return out
+}
+
+async function loadReferencedParentMessages(
+  conversationId: string,
+  messages: MessageRow[],
+): Promise<MessageRow[]> {
+  const parentIds = Array.from(
+    new Set(messages.map((m) => m.parentMessageId).filter((id): id is string => Boolean(id))),
+  )
+  if (parentIds.length === 0) return []
+  return db
+    .select()
+    .from(schema.messages)
+    .where(
+      and(
+        eq(schema.messages.conversationId, conversationId),
+        inArray(schema.messages.id, parentIds),
+        eq(schema.messages.status, 'complete'),
+      ),
+    )
+}
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+function escapeXmlText(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }

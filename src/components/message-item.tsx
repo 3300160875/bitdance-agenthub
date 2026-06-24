@@ -1,6 +1,6 @@
 'use client'
 
-import { AtSign, CornerUpLeft, Loader2, Pencil, Pin, RotateCcw, Star, Trash2 } from 'lucide-react'
+import { AtSign, Check, Clipboard, CornerUpLeft, Loader2, Pencil, Pin, RotateCcw, Star, Trash2 } from 'lucide-react'
 import { memo, useState } from 'react'
 
 import { AgentAvatar } from '@/components/agent-avatar'
@@ -19,7 +19,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { editAndResendMessage, regenerateLastResponse, toggleMessagePin, withdrawMessage } from '@/lib/api'
+import {
+  editAndResendMessage,
+  regenerateLastResponse,
+  retryFailedTaskMessage,
+  toggleMessagePin,
+  withdrawMessage,
+} from '@/lib/api'
 import { cn } from '@/lib/utils'
 import type { MessageRow } from '@/db/schema'
 import { PIN_LIMIT_PER_CONVERSATION } from '@/shared/constants'
@@ -60,10 +66,13 @@ function MessageItemImpl({ message }: { message: MessageRow }) {
   const name = isUser ? '我' : message.role === 'system' ? '系统' : agent?.name ?? 'Unknown'
   const isLatestUser = isUser && latestUserId === message.id
   const isLatestAgent = !isUser && latestAgentId === message.id
+  const canRetryFailedTask = !isUser && message.status === 'error'
 
   const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [confirmWithdraw, setConfirmWithdraw] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const copyableText = extractCopyableMessageText(message)
 
   // 原 message.parts 中的 text 部分（用于 inline edit 的初始值）
   const initialText = isUser
@@ -140,6 +149,19 @@ function MessageItemImpl({ message }: { message: MessageRow }) {
     }
   }
 
+  const handleRetryFailedTask = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const result = await retryFailedTaskMessage(message.id, message.conversationId)
+      upsertMessage(result.message)
+    } catch (err) {
+      console.error('[MessageItem] retry failed task failed', err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleTogglePin = async () => {
     // 未 pin 且已达上限 → 按钮 disabled 拦截，这里不会触发；服务端兜底
     if (busy) return
@@ -151,6 +173,17 @@ function MessageItemImpl({ message }: { message: MessageRow }) {
       console.error('[MessageItem] toggle pin failed', err)
     } finally {
       setBusy(false)
+    }
+  }
+
+  const handleCopyMessage = async () => {
+    if (!copyableText) return
+    try {
+      await navigator.clipboard.writeText(copyableText)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1200)
+    } catch (err) {
+      console.error('[MessageItem] copy failed', err)
     }
   }
 
@@ -300,6 +333,18 @@ function MessageItemImpl({ message }: { message: MessageRow }) {
             </button>
             <button
               type="button"
+              onClick={() => void handleCopyMessage()}
+              disabled={!copyableText}
+              className={cn(
+                'transition disabled:opacity-30',
+                copied ? 'text-emerald-600 hover:text-emerald-600' : 'hover:text-foreground',
+              )}
+              title={copied ? '已复制' : copyableText ? '复制消息正文' : '没有可复制正文'}
+            >
+              {copied ? <Check className="size-3.5" /> : <Clipboard className="size-3.5" />}
+            </button>
+            <button
+              type="button"
               onClick={() => void handleTogglePin()}
               disabled={busy || (!isPinned && pinnedCount >= PIN_LIMIT_PER_CONVERSATION)}
               className={cn(
@@ -349,6 +394,18 @@ function MessageItemImpl({ message }: { message: MessageRow }) {
                 <RotateCcw className={cn('size-3.5', busy && 'animate-spin')} />
               </button>
             )}
+            {canRetryFailedTask && (
+              <button
+                type="button"
+                onClick={() => void handleRetryFailedTask()}
+                disabled={busy}
+                className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-red-700 transition hover:border-red-300 hover:bg-red-100 hover:text-red-800 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                title="加载旧计划，跳过已完成任务，从失败节点继续执行"
+              >
+                <RotateCcw className={cn('size-3.5', busy && 'animate-spin')} />
+                <span>从失败处继续</span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -389,6 +446,22 @@ MessageItem.displayName = 'MessageItem'
 function formatTime(ts: number): string {
   const d = new Date(ts)
   return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+}
+
+function extractCopyableMessageText(message: MessageRow): string {
+  const chunks: string[] = []
+  for (const part of message.parts) {
+    if (part.type === 'text') {
+      const text = part.content.trim()
+      if (text) chunks.push(text)
+    } else if (part.type === 'code') {
+      const code = part.content.trim()
+      if (code) {
+        chunks.push(part.language ? `\`\`\`${part.language}\n${code}\n\`\`\`` : code)
+      }
+    }
+  }
+  return chunks.join('\n\n').trim()
 }
 
 function formatTokenShort(n: number): string {

@@ -21,13 +21,13 @@ export interface CreateAgentArgs {
   description: string
   capabilities: string[]
   systemPrompt: string
-  /** 'custom' (默认) | 'claude-code' | 'codex'。SDK adapter 用内置工具集 + 仅需 modelId */
+  /** 'custom' (默认) | 'claude-code' | 'codex'。Codex 仍使用 toolNames 作为 AgentHub MCP 白名单。 */
   adapterName?: 'custom' | 'claude-code' | 'codex'
   /** custom: required；SDK adapter: 忽略（可不传） */
   modelProvider?: ModelProvider
   /** custom: required；SDK adapter: 可选，默认 SDK 默认模型 */
   modelId?: string
-  /** SDK adapter 忽略此字段（SDK 内置工具集，不走 toolRegistry）*/
+  /** custom / codex 使用此字段；codex 用它控制 AgentHub MCP 工具白名单。Claude Code 忽略。 */
   toolNames: string[]
   supportsVision?: boolean
   apiKey?: string | null
@@ -62,8 +62,8 @@ export async function createCustomAgent(args: CreateAgentArgs) {
     modelId: args.modelId ?? null,
     apiKey: args.apiKey?.trim() || null,
     apiBaseUrl: args.apiBaseUrl?.trim() || null,
-    // SDK adapter 走各自内置工具集，不消费 toolNames；强制空数组避免 UI 残留
-    toolNames: adapterName === 'custom' ? args.toolNames : [],
+    // Codex 仍通过 toolNames 控制 AgentHub MCP 工具白名单；Claude Code 使用 SDK 内置工具集。
+    toolNames: adapterName === 'claude-code' ? [] : args.toolNames,
     isBuiltin: false,
     isOrchestrator: false,
     supportsVision: args.supportsVision ?? false,
@@ -147,17 +147,17 @@ export async function updateCustomAgent(agentId: string, patch: UpdateAgentPatch
     if (patch.modelProvider !== undefined) updates.modelProvider = patch.modelProvider
     if (patch.toolNames !== undefined) updates.toolNames = patch.toolNames
   } else {
-    // SDK adapter 走各自内置工具集，不消费 modelProvider/toolNames。
     if (patch.adapterName !== undefined && patch.modelId === undefined) {
       updates.modelId = null
     }
-    if (
-      patch.adapterName !== undefined ||
-      patch.modelProvider !== undefined ||
-      patch.toolNames !== undefined
-    ) {
+    if (patch.adapterName !== undefined || patch.modelProvider !== undefined) {
       updates.modelProvider = null
-      updates.toolNames = []
+    }
+    if (nextAdapterName === 'codex') {
+      if (patch.toolNames !== undefined) updates.toolNames = patch.toolNames
+    } else {
+      // Claude Code 走 SDK 内置工具集，不消费 AgentHub toolNames。
+      if (patch.adapterName !== undefined || patch.toolNames !== undefined) updates.toolNames = []
     }
   }
 

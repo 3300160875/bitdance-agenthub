@@ -61,7 +61,7 @@
 
 **SDK adapter 说明**：
 - `claude-code`：使用 `@anthropic-ai/claude-agent-sdk`，`toolNames=[]`，SDK 内置工具集；Review 模式通过 `canUseTool` 桥到 AgentHub 审批。
-- `codex`：使用 `@openai/codex-sdk`，`toolNames=[]`，SDK 内置本地命令 / 文件变更 / MCP / 计划事件；Review 模式以 read-only sandbox 运行，Auto 模式以 workspace-write sandbox 运行；自定义 Base URL 必须支持 Codex/Responses，DeepSeek 没有 `/responses`，不能走 Codex adapter。
+- `codex`：使用 `@openai/codex-sdk`，`modelId=NULL` 时不向 SDK 传 model、使用当前 Codex 登录态 / 后端默认模型；`toolNames` 保留并作为 AgentHub MCP 工具白名单；Codex SDK 原生本地命令 / 文件变更能力不由 `toolNames` 控制，而由会话 `codexPermissionMode` 控制。Orchestrator 的 plan / aggregate 阶段会被 AgentRunner 强制降为 read-only；子 Agent 默认继承会话权限（当前默认 `danger-full-access`）。自定义 Base URL 必须支持 Codex/Responses，DeepSeek 没有 `/responses`，不能走 Codex adapter。
 
 **用户选 Anthropic 会发生什么**：创建 / 编辑成功（DB 行写入），但发消息时 Adapter throw → run 失败 → 错误消息显示在对话里。**TODO**：UI 应该在选 Anthropic 时给警告 banner，或者干脆暂时下掉这个选项。
 
@@ -80,10 +80,10 @@ agent.apiKey (per-agent 自定义)
             openai      → OPENAI_API_KEY
             openai-compatible → 无全局 fallback，必须填 agent.apiKey
             anthropic   → ANTHROPIC_API_KEY
-            codex       → CODEX_API_KEY / OPENAI_API_KEY（AgentHub 隔离 CODEX_HOME，不读 ~/.codex）
+            codex       → 默认不读取 OPENAI_API_KEY；使用 AgentHub 隔离 CODEX_HOME 登录态。仅当 agent.apiKey 显式填写时才进入 API-key 模式。
 ```
 
-Custom provider 实现在 `custom-provider-client.ts` 的 `resolveCustomProviderClientConfig(provider, overrideKey, apiBaseUrl)`；SDK adapter 的 key 解析由 `agent-runner.ts:buildAdapterInput` 统一注入。
+Custom provider 实现在 `custom-provider-client.ts` 的 `resolveCustomProviderClientConfig(provider, overrideKey, apiBaseUrl)`；SDK adapter 的 key 解析由 `agent-runner.ts:buildAdapterInput` 统一注入。Codex 特例：为避免全局 `OPENAI_API_KEY` 覆盖本地 Codex 登录态，`adapterName='codex'` 默认不会从 app_settings / env fallback 注入 OpenAI key。
 
 `apiBaseUrl` 不是跨 adapter 通用的“OpenAI 兼容”开关。Claude Code 的 Base URL 走 Anthropic 兼容协议；Codex 的 Base URL 走 Codex/Responses runtime；Custom `openai-compatible` 的 Base URL 才走 OpenAI Chat Completions 兼容协议。
 
@@ -108,7 +108,7 @@ Custom provider 实现在 `custom-provider-client.ts` 的 `resolveCustomProvider
 const AVAILABLE_AGENT_TOOLS = ['write_artifact', 'deploy_artifact', 'deploy_workspace', 'read_artifact', 'read_attachment', 'ask_user', 'fs_read', 'fs_write', 'bash'] as const
 ```
 
-UI 当前允许勾选产物、附件和 workspace 相关常用工具。`plan_tasks` 不在列表里 —— 因为它是 Orchestrator 专用，自建 agent 不应装备。
+UI 当前允许为 `custom` 与 `codex` 勾选产物、附件和 workspace 相关常用工具。对 `codex` 来说，这些勾选项只控制 AgentHub MCP 工具白名单；`codex_command` / `codex_file_change` 等 Codex 原生能力由会话 Codex 权限模式控制。`plan_tasks` 不在列表里 —— 因为它是 Orchestrator 专用，自建 agent 不应装备。
 
 每个勾选项展示面向用户的中文 label + 一句权限说明 + 原始工具名（来自同文件的 `AGENT_TOOL_META`），而不是只露裸工具名。
 

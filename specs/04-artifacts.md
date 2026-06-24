@@ -44,6 +44,7 @@ type ArtifactContent =
 | `diff` | **DB JSON 列**（hunks 列表 + 目标 artifactId） | 历史兼容：只读双栏预览，不再作为 Agent 新产物类型 | legacy/internal |
 | `code_file` | **仅 workspacePath 入 DB**，文件本身在 workspace 文件系统 | 大代码文件 / 多文件项目，面板可从 workspace 加载 | workspace/fs + 用户面板编辑 |
 | `ppt` | **DB JSON 列**（slides 数组：legacy title/bullets 或 semantic blocks） | 幻灯片，分页预览 + 导出真 .pptx | `write_artifact` |
+| `diagram` | **DB JSON 列**（syntax + source） | Mermaid / 结构图源码，面板渲染或后续导出 | `write_artifact` |
 
 **为什么 code_file 不入 DB**：代码文件可能 MB 级，塞 SQLite JSON 列会卡。改为 workspace 引用 + checksum 校验。`code_file` 当前由 workspace 文件读写路径承载，产物面板根据 `artifact.conversationId + content.workspacePath` 读取文件内容；用户在面板内保存时，先写回 workspace 文件，再创建一个新的 `code_file` 版本记录更新 size/checksum。
 
@@ -51,12 +52,12 @@ type ArtifactContent =
 
 ## MVP 限制
 
-`write_artifact` 工具当前 `type` 接：`'web_app' | 'document' | 'image' | 'ppt'`。`diff` 不再暴露给 Agent 作为新产物类型；产物差异由 ArtifactPreviewPanel 的版本对比功能从两条已存版本确定性生成。`code_file` 仍不由 LLM 直接创建，避免把大文件内容塞进 DB 或绕过 workspace 文件写入路径。
+`write_artifact` 工具当前 `type` 接：`'web_app' | 'document' | 'image' | 'ppt' | 'diagram'`。`diff` 不再暴露给 Agent 作为新产物类型；产物差异由 ArtifactPreviewPanel 的版本对比功能从两条已存版本确定性生成。`code_file` 仍不由 LLM 直接创建，避免把大文件内容塞进 DB 或绕过 workspace 文件写入路径。
 
 源码 `src/server/tools/write-artifact.ts:21`：
 ```typescript
 const ArgsSchema = z.object({
-  type: z.enum(['web_app', 'document', 'image', 'ppt']),
+  type: z.enum(['web_app', 'document', 'image', 'ppt', 'diagram']),
   title: z.string().min(1),
   content: z.unknown(),
 })
@@ -109,6 +110,8 @@ document 类似：`{ content }` / `{ markdown }` / `{ text }` / 裸字符串都�
 image 接受 `{ url, alt? }` 或裸 URL 字符串。
 
 ppt 接受旧版 `{ title, bullets, notes?, layout? }` slide，也接受新版 block DSL：`subtitle`、`layout: 'content'|'two-column'|'metrics'|'timeline'|'quote'` 等，以及 `blocks`。支持的 block 类型固定为 `heading` / `paragraph` / `bullets` / `metric` / `quote` / `timeline` / `columns` / `callout` / `divider` / `spacer`；`columns` 子 block 只允许 `paragraph` / `bullets` / `metric` / `callout`。旧版 bullets 在渲染/导出边界由 `src/shared/ppt-normalize.ts` 归一化为 `{ type: 'bullets', items }`，不迁移历史 DB 行。PPT JSON 不允许直接嵌入 `data:*;base64,...` 这类无界二进制 payload；图片等大资产必须走可安全解析的 URL / 附件 / workspace 引用（当前 PPT 首版不实现图片 block）。
+
+diagram 接受 `{ syntax, source }`，其中 `syntax` 推荐 `mermaid`，`source` 保存可渲染的图源码。diagram 是 Agent 可显式创建的 DB 产物类型，也可以作为 `plan_tasks.expectedOutputs.type` / `write_artifact.type` 的一致交接类型。
 
 diff 解析逻辑仍保留在 `buildArtifactContent('diff', ...)`，用于旧 DB 行和内部兼容路径，但 `write_artifact` 的 zod schema / JSON Schema / LLM 描述不再接受 `diff`。
 

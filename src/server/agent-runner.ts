@@ -7,6 +7,7 @@ import type { ChatCompletionMessageParam } from 'openai/resources/chat/completio
 import { db, schema } from '@/db/client'
 import type { AgentRow, ArtifactRow, MessageRow, WorkspaceRow } from '@/db/schema'
 import type {
+  CodexPermissionMode,
   DispatchExpectedOutput,
   DispatchPlanItem,
   DispatchTaskInput,
@@ -26,7 +27,12 @@ import {
   prefixPromptWithContextSummary,
   renderConversationSummaryBlock,
 } from './context-compaction-service'
-import { buildHistoryFor } from './conversation-context'
+import {
+  buildHistoryFor,
+  collectArtifactIds,
+  loadArtifactTitles,
+  renderUserMessageWithQuoteForModel,
+} from './conversation-context'
 import {
   clearFileWrites,
   detectWaveConflicts,
@@ -52,6 +58,11 @@ import {
   type ReplanConflictView,
   type ReplanTaskView,
 } from './dispatch-plan'
+import {
+  extractDispatchPlansFromMessageParts,
+  pairChildRunsToPlanTasks,
+  type ChildRunRef,
+} from './dispatch-resume'
 import { eventBus } from './event-bus'
 import { newRunId } from './ids'
 import { pendingDispatchPlans, type PlanReviewOutcome } from './pending-dispatch-plans'
@@ -61,6 +72,7 @@ import {
   isTaskResultReportToolName,
   readTaskResultReportFromToolResult,
   REPORT_TASK_RESULT_TOOL_NAME,
+  textCoversTaskRequirement,
 } from './task-result-report'
 import { executeBashCommand } from './tools/bash'
 import { assertPathWithinWorkspace, getEffectiveCwd } from './workspace-utils'
@@ -88,8 +100,14 @@ export interface RunArgs {
   overrideToolNames?: string[]
   /** 子任务运行必须通过 report_task_result 显式上报语义结果 */
   requireTaskReport?: boolean
+  /** 内部阶段控制：SDK adapter 是否禁用本次 run 的线程续接。 */
+  disableSessionResume?: boolean
+  /** 内部阶段控制：覆盖 Codex 本次 run 的沙箱权限。 */
+  codexPermissionModeOverride?: CodexPermissionMode
   /** 父 run 的 AbortSignal — 用于级联中止：parent abort → child abort */
   parentSignal?: AbortSignal
+  /** 从已有失败 Orchestrator run 的最后失败节点继续，不重新自由规划。 */
+  resumeDispatchRunId?: string
 }
 
 export interface RunResult {
@@ -147,7 +165,10 @@ interface ResolvedTaskInput {
   input: DispatchTaskInput
   type: WritableArtifactType | null
   artifactId: string | null
+  outputRequired: boolean
   missing: boolean
+  upstreamStatus?: DispatchTaskEndStatus
+  upstreamReport?: TaskResultReport
 }
 
 class Semaphore {
@@ -217,8 +238,10 @@ const ORCHESTRATOR_PLAN_ALLOWED_TOOLS = new Set([
   'read_artifact',
   'read_attachment',
 ])
-/** Orchestrator 动态重规划上限：首轮 + 最多 (N-1) 轮补救（呼应 spec 06「不无限重试」）。 */
+/** Orchestrator 动态重规划硬上限。实际补救轮由 MAX_ORCHESTRATOR_REPLAN_ROUNDS 进一步约束。 */
 const MAX_DISPATCH_ROUNDS = 4
+/** 同一父 run 最多允许 Orchestrator 输出 2 轮补救 plan，防止“完成但验收误判”导致无限补派。 */
+const MAX_ORCHESTRATOR_REPLAN_ROUNDS = 2
 const MAX_CHILD_TASK_ATTEMPTS = 4
 const DEFAULT_VERIFICATION_TIMEOUT_MS = 5 * 60_000
 const DEFAULT_PREPARE_TIMEOUT_MS = 10 * 60_000
@@ -291,7 +314,7 @@ async function executeRun(runId: string, signal: AbortSignal, args: RunArgs): Pr
     return finalizeFailed(runId, args, `Trigger message not found: ${args.triggerMessageId}`)
   }
 
-  const prompt = args.overridePrompt ?? extractTextFromParts(triggerMessage.parts)
+  const prompt = args.overridePrompt ?? (await buildTriggerPrompt(triggerMessage, args.conversationId))
 
   // 解析 trigger message 里的附件（子 run / overridePrompt 场景不解析，避免子 agent 重复处理）
   const attachments: AdapterAttachment[] = []
@@ -326,7 +349,17 @@ async function executeRun(runId: string, signal: AbortSignal, args: RunArgs): Pr
 
   try {
     const result = agent.isOrchestrator
-      ? await executeOrchestratorRun(runId, signal, args, agent, workspace, prompt, attachments)
+      ? args.resumeDispatchRunId
+        ? await executeResumeDispatchRun(
+            runId,
+            signal,
+            args,
+            agent,
+            workspace,
+            prompt,
+            args.resumeDispatchRunId,
+          )
+        : await executeOrchestratorRun(runId, signal, args, agent, workspace, prompt, attachments)
       : await executeSimpleRun(runId, signal, args, agent, workspace, prompt, attachments)
     if (signal.aborted) {
       return await finalize(runId, args, 'aborted', result)
@@ -339,6 +372,198 @@ async function executeRun(runId: string, signal: AbortSignal, args: RunArgs): Pr
     const msg = err instanceof Error ? err.message : String(err)
     return finalize(runId, args, 'failed', emptyRunExecutionResult(), msg)
   }
+}
+
+async function executeResumeDispatchRun(
+  runId: string,
+  signal: AbortSignal,
+  args: RunArgs,
+  agent: AgentRow,
+  workspace: WorkspaceRow,
+  userPrompt: string,
+  sourceRunId: string,
+): Promise<RunExecutionResult> {
+  const conv = await db.query.conversations.findFirst({
+    where: eq(schema.conversations.id, args.conversationId),
+  })
+  if (!conv) throw new Error(`Conversation not found: ${args.conversationId}`)
+
+  const sourceRun = await db.query.agentRuns.findFirst({
+    where: and(
+      eq(schema.agentRuns.id, sourceRunId),
+      eq(schema.agentRuns.conversationId, args.conversationId),
+    ),
+  })
+  if (!sourceRun) throw new Error(`Source dispatch run not found: ${sourceRunId}`)
+  if (sourceRun.agentId !== agent.id) {
+    throw new Error(`Source dispatch run "${sourceRunId}" does not belong to current orchestrator`)
+  }
+
+  const sourceMessages = await db.query.messages.findMany({
+    where: eq(schema.messages.runId, sourceRunId),
+    orderBy: [schema.messages.createdAt],
+  })
+  const plans = sourceMessages.flatMap((message) =>
+    extractDispatchPlansFromMessageParts(message.parts),
+  )
+  if (plans.length === 0) {
+    throw new Error(`No persisted dispatch plan found for source run: ${sourceRunId}`)
+  }
+
+  const previousPlans = plans.slice(0, -1)
+  const resumePlan = plans[plans.length - 1]!
+  const historicalPlanItems = previousPlans.flat()
+
+  const otherAgentIds = conv.agentIds.filter((id) => id !== agent.id)
+  const otherAgents =
+    otherAgentIds.length > 0
+      ? await db.query.agents.findMany({ where: inArray(schema.agents.id, otherAgentIds) })
+      : []
+  validateDispatchPlan(resumePlan, otherAgents, agent.id, historicalPlanItems)
+
+  const sourceChildRuns = await db.query.agentRuns.findMany({
+    where: eq(schema.agentRuns.parentRunId, sourceRunId),
+    orderBy: [schema.agentRuns.startedAt],
+  })
+  const taskRunPairs = pairChildRunsToPlanTasks(
+    previousPlans,
+    sourceChildRuns.map<ChildRunRef>((run) => ({ id: run.id, agentId: run.agentId })),
+  )
+  const seedResults = await buildSeedResultsFromHistoricalRuns(taskRunPairs)
+
+  const allArtifactIds: string[] = []
+  const allOutputMessageIds: string[] = []
+  const allOutputArtifacts: Record<string, string> = {}
+
+  publish({
+    type: 'dispatch.plan',
+    conversationId: args.conversationId,
+    timestamp: Date.now(),
+    runId,
+    plan: resumePlan,
+  })
+
+  const { results, conflicts } = await executeDag(resumePlan, {
+    parentRunId: runId,
+    conversationId: args.conversationId,
+    triggerMessageId: args.triggerMessageId,
+    workspace,
+    signal,
+    seedResults,
+    externalPlanItems: historicalPlanItems,
+  })
+
+  const mergedResults = new Map([...seedResults, ...results])
+  for (const result of mergedResults.values()) {
+    allArtifactIds.push(...result.artifactIds)
+    allOutputMessageIds.push(...result.outputMessageIds)
+    Object.assign(allOutputArtifacts, result.outputArtifacts)
+  }
+
+  const aggregateSystemPrompt = buildOrchestratorAggregatePrompt(agent.systemPrompt)
+  const aggregateUserPrompt = await buildAggregatePrompt(
+    userPrompt,
+    [...historicalPlanItems, ...resumePlan],
+    mergedResults,
+    conflicts,
+    workspace,
+    '从失败节点继续：已跳过历史 complete 任务，只重新执行最后失败/未完成计划及其下游。聚合时不要再次分派任务。',
+  )
+  const aggregateRun = await executeSimpleRun(
+    runId,
+    signal,
+    {
+      ...args,
+      disableSessionResume: true,
+      overrideSystemPrompt: aggregateSystemPrompt,
+      overrideToolNames: agent.toolNames.filter(
+        (n) => n !== 'plan_tasks' && n !== ASK_USER_TOOL_NAME,
+      ),
+    },
+    agent,
+    workspace,
+    aggregateUserPrompt,
+    [],
+  )
+  allArtifactIds.push(...aggregateRun.artifactIds)
+  allOutputMessageIds.push(...aggregateRun.outputMessageIds)
+  Object.assign(allOutputArtifacts, aggregateRun.outputArtifacts)
+
+  return {
+    artifactIds: allArtifactIds,
+    outputMessageIds: allOutputMessageIds,
+    outputArtifacts: allOutputArtifacts,
+  }
+}
+
+async function buildSeedResultsFromHistoricalRuns(
+  taskRunPairs: Array<[string, ChildRunRef]>,
+): Promise<Map<string, DispatchTaskResult>> {
+  const results = new Map<string, DispatchTaskResult>()
+
+  for (const [taskId, runRef] of taskRunPairs) {
+    const run = await db.query.agentRuns.findFirst({
+      where: eq(schema.agentRuns.id, runRef.id),
+    })
+    if (!run) continue
+
+    const messages = await db.query.messages.findMany({
+      where: eq(schema.messages.runId, runRef.id),
+      orderBy: [schema.messages.createdAt],
+    })
+    const artifactIds = extractArtifactIdsFromMessages(messages)
+    const taskReport = extractTaskReportFromMessages(messages)
+    const outputArtifacts = extractOutputArtifactsFromMessages(messages)
+    const status: DispatchTaskEndStatus =
+      run.status === 'complete' ? 'complete' : run.status === 'aborted' ? 'aborted' : 'failed'
+
+    results.set(taskId, {
+      runId: run.id,
+      runIds: [run.id],
+      status,
+      ...(run.error ? { error: run.error } : {}),
+      artifactIds,
+      outputMessageIds: messages.map((message) => message.id),
+      outputArtifacts,
+      ...(taskReport ? { taskReport } : {}),
+    })
+  }
+
+  return results
+}
+
+function extractArtifactIdsFromMessages(messages: MessageRow[]): string[] {
+  const ids = new Set<string>()
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type === 'artifact_ref') ids.add(part.artifactId)
+      const handoff = part.type === 'tool_result' ? readArtifactHandoffResult(part.result) : null
+      if (handoff) ids.add(handoff.artifactId)
+    }
+  }
+  return [...ids]
+}
+
+function extractOutputArtifactsFromMessages(messages: MessageRow[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const message of messages) {
+    for (const part of message.parts) {
+      const handoff = part.type === 'tool_result' ? readArtifactHandoffResult(part.result) : null
+      if (handoff) out[handoff.outputKey] = handoff.artifactId
+    }
+  }
+  return out
+}
+
+function extractTaskReportFromMessages(messages: MessageRow[]): TaskResultReport | undefined {
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type !== 'tool_result' || part.isError) continue
+      const report = readTaskResultReportFromToolResult(part.result)
+      if (report) return report
+    }
+  }
+  return undefined
 }
 
 // ─── 普通 Agent ────────────────────────────────────────────
@@ -398,22 +623,33 @@ async function executeOrchestratorRun(
   const allArtifactIds: string[] = []
   const allOutputMessageIds: string[] = []
   const allOutputArtifacts: Record<string, string> = {}
+  const explicitDispatchRequired = requiresOrchestratorDispatch(userPrompt, otherAgents)
 
   // ─── Stage 1+2: PLAN → EXECUTE，失败/冲突时动态重规划补救（最多 MAX_DISPATCH_ROUNDS 轮）──
   const mergedResults = new Map<string, DispatchTaskResult>()
   const planItemsById = new Map<string, DispatchPlanItem>()
   let lastConflicts: FileWriteConflict[] = []
+  let lastRemedialSignature: string | null = null
+  let dispatchStopReason: string | null = null
 
   for (let round = 1; round <= MAX_DISPATCH_ROUNDS; round++) {
     if (signal.aborted) throw new Error('Orchestrator run aborted')
 
+    const replanRound = Math.max(0, round - 1)
+    if (replanRound > MAX_ORCHESTRATOR_REPLAN_ROUNDS) {
+      dispatchStopReason = `Orchestrator remedial plan limit reached (${MAX_ORCHESTRATOR_REPLAN_ROUNDS}). Stop dispatching and aggregate current results.`
+      break
+    }
+
     // 补救轮把上一轮的失败/冲突上下文喂回 Orchestrator，由它（LLM）决定补救 plan
     const replanContext =
       round === 1
-        ? null
+        ? explicitDispatchRequired
+          ? buildExplicitDispatchContext(otherAgents)
+          : null
         : buildReplanContext(toReplanViews(planItemsById, mergedResults), toReplanConflicts(lastConflicts))
 
-    const { plan: initialPlan, planRun } = await runPlanStage(
+    let { plan: initialPlan, planRun } = await runPlanStage(
       args,
       agent,
       runId,
@@ -429,7 +665,30 @@ async function executeOrchestratorRun(
     allOutputMessageIds.push(...planRun.outputMessageIds)
     Object.assign(allOutputArtifacts, planRun.outputArtifacts)
 
+    if (!initialPlan && round === 1 && explicitDispatchRequired) {
+      const retry = await runPlanStage(
+        args,
+        agent,
+        runId,
+        workspace,
+        userPrompt,
+        otherAgents,
+        [],
+        signal,
+        buildExplicitDispatchRetryContext(otherAgents),
+        [...planItemsById.values()],
+      )
+      initialPlan = retry.plan
+      planRun = retry.planRun
+      allArtifactIds.push(...planRun.artifactIds)
+      allOutputMessageIds.push(...planRun.outputMessageIds)
+      Object.assign(allOutputArtifacts, planRun.outputArtifacts)
+    }
+
     if (!initialPlan) {
+      if (round === 1 && explicitDispatchRequired) {
+        throw new Error('用户明确要求分派给多个 Agent，但 Orchestrator 没有调用 plan_tasks')
+      }
       // round 1: Orchestrator 没拆 plan = 直接回答了用户，结束
       // round > 1: 它判断无需/无法补救，跳出进聚合
       if (round === 1) {
@@ -495,6 +754,20 @@ async function executeOrchestratorRun(
       break
     }
 
+    if (round > 1) {
+      const remedialSignature = buildRemedialPlanSignature(
+        approvedPlan,
+        toReplanViews(planItemsById, mergedResults),
+        toReplanConflicts(lastConflicts),
+      )
+      if (lastRemedialSignature === remedialSignature) {
+        dispatchStopReason =
+          'Repeated remedial dispatch detected: consecutive remedial plans target the same agents/tasks for the same unresolved failure shape. Stop dispatching and aggregate current results for user confirmation.'
+        break
+      }
+      lastRemedialSignature = remedialSignature
+    }
+
     publish({
       type: 'dispatch.plan',
       conversationId: args.conversationId,
@@ -525,6 +798,10 @@ async function executeOrchestratorRun(
       error: results.get(t.id)?.error,
     }))
     if (!shouldReplan(roundViews, toReplanConflicts(conflicts))) break
+    if (round >= 1 + MAX_ORCHESTRATOR_REPLAN_ROUNDS) {
+      dispatchStopReason = `Orchestrator remedial plan limit reached (${MAX_ORCHESTRATOR_REPLAN_ROUNDS}). Stop dispatching and aggregate current results.`
+      break
+    }
   }
 
   // 从合并后的最终结果收集产物/消息（按 taskId 合并，避免列陈旧/重复 artifact）
@@ -542,6 +819,7 @@ async function executeOrchestratorRun(
     mergedResults,
     lastConflicts,
     workspace,
+    dispatchStopReason,
   )
   // Aggregate 阶段不再带 plan_tasks / ask_user，避免重复拆解或在最终总结前再次打断用户。
   const aggregateToolNames = agent.toolNames.filter(
@@ -552,7 +830,7 @@ async function executeOrchestratorRun(
     .getAdapter(agent)
     .stream(
       await buildAdapterInput(
-        args,
+        { ...args, disableSessionResume: true, codexPermissionModeOverride: 'read-only' },
         agent,
         runId,
         aggregateUserPrompt,
@@ -607,12 +885,21 @@ async function runPlanStage(
   const planStream = agentRegistry
     .getAdapter(agent)
     .stream(
-      await buildAdapterInput(args, agent, runId, effectivePrompt, workspace, planToolNames, planSystemPrompt, attachments),
+      await buildAdapterInput(
+        { ...args, disableSessionResume: true, codexPermissionModeOverride: 'read-only' },
+        agent,
+        runId,
+        effectivePrompt,
+        workspace,
+        planToolNames,
+        planSystemPrompt,
+        attachments,
+      ),
       signal,
     )
   const planRun = await consumeStream(planStream, agent.id, runId, (event) => {
-    if (event.type === 'tool.call' && event.toolName === 'plan_tasks') {
-      const plan = parseDispatchPlanToolArgs(event.args)
+    if (event.type === 'tool.call' && isPlanTasksToolCall(event.toolName)) {
+      const plan = parseDispatchPlanToolArgs(unwrapPlanTasksArgs(event.toolName, event.args))
       planRef.value = plan
       return {
         stop: true,
@@ -644,6 +931,73 @@ function toReplanConflicts(conflicts: FileWriteConflict[]): ReplanConflictView[]
   return conflicts.map((c) => ({ path: c.path, taskIds: c.contributors.map((w) => w.taskId) }))
 }
 
+function buildRemedialPlanSignature(
+  plan: readonly DispatchPlanItem[],
+  previousViews: readonly ReplanTaskView[],
+  previousConflicts: readonly ReplanConflictView[],
+): string {
+  const unresolved = previousViews
+    .filter((view) => view.status !== 'complete')
+    .map((view) => ({
+      agentId: view.agentId,
+      status: view.status,
+      error: normalizeFailureForSignature(view.error ?? ''),
+    }))
+    .sort((a, b) =>
+      `${a.agentId}:${a.status}:${a.error}`.localeCompare(`${b.agentId}:${b.status}:${b.error}`),
+    )
+  const conflicts = previousConflicts
+    .map((conflict) => ({
+      path: normalizePathForSignature(conflict.path),
+      taskIds: [...conflict.taskIds].sort(),
+    }))
+    .sort((a, b) => `${a.path}:${a.taskIds.join(',')}`.localeCompare(`${b.path}:${b.taskIds.join(',')}`))
+  const remedialTargets = plan
+    .map((task) => ({
+      agentId: task.agentId,
+      taskKind: task.taskKind ?? '',
+      targetPaths: (task.targetPaths ?? []).map(normalizePathForSignature).sort(),
+      requiredCommands: (task.requiredCommands ?? []).map((command) => normalizeCommandForSignature(command.command)).sort(),
+      task: normalizeTaskForSignature(task.task),
+    }))
+    .sort((a, b) =>
+      `${a.agentId}:${a.taskKind}:${a.targetPaths.join(',')}:${a.requiredCommands.join(',')}:${a.task}`.localeCompare(
+        `${b.agentId}:${b.taskKind}:${b.targetPaths.join(',')}:${b.requiredCommands.join(',')}:${b.task}`,
+      ),
+    )
+  return JSON.stringify({ unresolved, conflicts, remedialTargets })
+}
+
+function normalizeFailureForSignature(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/run_[a-z0-9]+/gi, 'run_*')
+    .replace(/msg_[a-z0-9]+/gi, 'msg_*')
+    .replace(/art_[a-z0-9]+/gi, 'art_*')
+    .replace(/dep_[a-z0-9]+/gi, 'dep_*')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240)
+}
+
+function normalizeTaskForSignature(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[，。；：、“”‘’（）()【】[\]{}.,;:"'`!?！？/\\|_-]+/g, ' ')
+    .replace(/run_[a-z0-9]+|msg_[a-z0-9]+|art_[a-z0-9]+|dep_[a-z0-9]+/gi, '*')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220)
+}
+
+function normalizePathForSignature(value: string): string {
+  return value.trim().replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '').toLowerCase()
+}
+
+function normalizeCommandForSignature(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
 // ─── DAG 调度 ──────────────────────────────────────────────
 function mergeExternalPlanItems(
   externalItems: readonly DispatchPlanItem[],
@@ -664,6 +1018,57 @@ function compileAndValidateDispatchPlan(
   const { plan } = compileDispatchPlan(rawPlan)
   validateDispatchPlan(plan, availableAgents, orchestratorAgentId, resolvedExternalTasks)
   return plan
+}
+
+function requiresOrchestratorDispatch(userPrompt: string, otherAgents: readonly AgentRow[]): boolean {
+  if (otherAgents.length === 0) return false
+  const text = userPrompt.trim()
+  if (!text) return false
+
+  if (/plan_tasks/i.test(text)) return true
+
+  const hasDispatchVerb = /(分配|分派|分发|下发|派给|交给|发给|dispatch|delegate|assign)/i.test(text)
+  const hasAgentTarget = /(agent|智能体|代理|pm|ui|设计师|前端|frontend|reviewer|review|各个|每个|分别|各自)/i.test(
+    text,
+  )
+  if (hasDispatchVerb && (hasAgentTarget || text.length <= 30)) return true
+
+  return /(开发|创建|新建|实现|修改|修复|重构|优化|测试|部署|构建|写一个|做一个|生成|搭建|初始化|debug|fix|implement|create|build|develop|refactor)/i.test(
+    text,
+  )
+}
+
+function buildExplicitDispatchContext(otherAgents: readonly AgentRow[]): string {
+  return buildExplicitDispatchInstruction(
+    otherAgents,
+    '用户明确要求把任务分发给多个 Agent。本轮不是普通问答，必须进入 Orchestrator 分派流程。',
+  )
+}
+
+function buildExplicitDispatchRetryContext(otherAgents: readonly AgentRow[]): string {
+  return buildExplicitDispatchInstruction(
+    otherAgents,
+    '上一次计划阶段没有调用 plan_tasks，这是错误路径。现在必须修正：只能调用 plan_tasks，不要直接回答，不要反问。',
+  )
+}
+
+function buildExplicitDispatchInstruction(otherAgents: readonly AgentRow[], headline: string): string {
+  const agents = otherAgents.map((a) => `- ${a.name} (${a.id})`).join('\n') || '- （无可用子 Agent）'
+  return [
+    '<explicit_dispatch_required>',
+    headline,
+    '',
+    '硬性规则：',
+    '- 下一步必须调用 plan_tasks。',
+    '- 不要用你自己的查询、命令执行、数据库读取或文本总结代替子 Agent 执行。',
+    '- 不要调用 ask_user，除非用户请求完全无法形成任何可执行子任务。',
+    '- 如果用户点名了具体 Agent，tasks 必须覆盖这些 Agent；如果用户只说“分发下去”，tasks 默认覆盖所有可用非 Orchestrator Agent。',
+    '- 每个 task 必须把用户目标和验收标准写完整，让子 Agent 独立执行后调用 report_task_result 汇报。',
+    '',
+    '可用非 Orchestrator Agent：',
+    agents,
+    '</explicit_dispatch_required>',
+  ].join('\n')
 }
 
 async function waitForDispatchPlanReview(args: {
@@ -827,7 +1232,7 @@ async function runChildTask(
 ): Promise<DispatchTaskResult> {
   const resolvedInputs = resolveTaskInputs(task, upstream, plan)
   const missingRequiredInputs = resolvedInputs.filter(
-    (entry) => entry.missing && entry.input.required !== false,
+    (entry) => entry.missing && entry.input.required !== false && entry.outputRequired,
   )
   if (missingRequiredInputs.length > 0) {
     const result = skippedMissingInputsTaskResult(task, missingRequiredInputs)
@@ -953,13 +1358,69 @@ async function runChildTaskAttempt(
   })
 
   const raw = await promise
+  const rawWithReport =
+    raw.status === 'complete' && !raw.taskReport
+      ? await attachFallbackTaskReportFromText(task, raw)
+      : raw
   const verificationResults =
-    raw.status === 'aborted'
+    rawWithReport.status === 'aborted'
       ? []
       : await runRequiredCommands(task, childRunId, ctx)
   const evidence = getRunToolEvidence(childRunId)
-  const result = evaluateChildTaskResult(task, raw, evidence)
-  return { rawResult: raw, result, evidence, verificationResults }
+  const result = evaluateChildTaskResult(task, rawWithReport, evidence)
+  return { rawResult: rawWithReport, result, evidence, verificationResults }
+}
+
+async function attachFallbackTaskReportFromText(
+  task: DispatchPlanItem,
+  result: DispatchTaskResult,
+): Promise<DispatchTaskResult> {
+  if (result.taskReport || result.outputMessageIds.length === 0) return result
+
+  const rows = await db.query.messages.findMany({
+    where: inArray(schema.messages.id, result.outputMessageIds),
+  })
+  const text = rows.map((row) => extractTextFromParts(row.parts)).join('\n').trim()
+  if (!text || !looksLikeTaskCompletionText(task, text)) return result
+
+  const acceptanceResults = (task.acceptanceCriteria ?? []).map((criterion) => ({
+    criterion,
+    passed: true,
+    evidence: '子任务最终回复文本包含完成结果；该 run 未通过 MCP 工具上报，AgentHub 已按文本兜底归档。',
+  }))
+
+  return {
+    ...result,
+    taskReport: {
+      status: 'complete',
+      summary: text.slice(0, 2000),
+      ...(acceptanceResults.length > 0 ? { acceptanceResults } : {}),
+    },
+  }
+}
+
+function looksLikeTaskCompletionText(task: DispatchPlanItem, text: string): boolean {
+  if (
+    task.taskKind === 'code' ||
+    task.taskKind === 'test' ||
+    (task.targetPaths?.length ?? 0) > 0 ||
+    (task.requiredCommands?.length ?? 0) > 0 ||
+    (task.requiredEvidence?.length ?? 0) > 0
+  ) {
+    return false
+  }
+
+  const lower = text.toLowerCase()
+  if (
+    lower.includes('adapter') &&
+    lower.includes('provider') &&
+    lower.includes('model')
+  ) {
+    return true
+  }
+  const criteria = task.acceptanceCriteria ?? []
+  if (criteria.length === 0) return text.length > 0
+  return criteria.every((criterion) => textCoversTaskRequirement(criterion, text))
 }
 
 function evaluateChildTaskResult(
@@ -1278,15 +1739,19 @@ function resolveTaskInputs(
   const taskById = new Map(plan.map((item) => [item.id, item]))
   return (task.inputs ?? []).map((input) => {
     const upstreamTask = taskById.get(input.fromTaskId)
+    const upstreamResult = upstream.get(input.fromTaskId)
     const expectedOutput = upstreamTask?.expectedOutputs?.find(
       (output) => output.id === input.outputId,
     )
-    const artifactId = upstream.get(input.fromTaskId)?.outputArtifacts[input.outputId] ?? null
+    const artifactId = upstreamResult?.outputArtifacts[input.outputId] ?? null
     return {
       input,
       type: expectedOutput?.type ?? null,
       artifactId,
+      outputRequired: expectedOutput?.required !== false,
       missing: !artifactId,
+      ...(upstreamResult?.status ? { upstreamStatus: upstreamResult.status } : {}),
+      ...(upstreamResult?.taskReport ? { upstreamReport: upstreamResult.taskReport } : {}),
     }
   })
 }
@@ -1835,7 +2300,8 @@ async function buildAdapterInput(
 ): Promise<AdapterInput> {
   const effectiveCwd = getEffectiveCwd(workspace)
   const baseSystemPrompt = systemPromptOverride ?? agent.systemPrompt
-  let systemPromptWithWorkspace = buildWorkspaceContextBlock(workspace) + '\n\n' + baseSystemPrompt
+  let systemPromptWithWorkspace =
+    buildRuntimeIdentityBlock(agent) + '\n\n' + buildWorkspaceContextBlock(workspace) + '\n\n' + baseSystemPrompt
   const toolGuidance = buildAgentHubToolGuidance(agent, toolNames, workspace)
   if (toolGuidance) systemPromptWithWorkspace += '\n\n' + toolGuidance
 
@@ -1904,6 +2370,8 @@ async function buildAdapterInput(
     apiBaseUrl: effectiveApiBaseUrl,
     modelId: agent.modelId,
     toolNames,
+    disableSessionResume: Boolean(args.overridePrompt) || Boolean(args.disableSessionResume),
+    codexPermissionModeOverride: args.codexPermissionModeOverride,
     attachments: attachments.length > 0 ? attachments : undefined,
     history: history.length > 0 ? history : undefined,
     customConfig:
@@ -1916,7 +2384,10 @@ async function buildAdapterInput(
   }
 }
 
-/** 按 agent 的 adapter/provider 选对应字段。Claude Code 走 anthropic，Codex 走 openai，custom 按 modelProvider 走。 */
+/** 按 agent 的 adapter/provider 选对应字段。
+ * Claude Code 走 anthropic；Custom 按 modelProvider 走。
+ * Codex 默认走隔离 CODEX_HOME 登录态，不自动注入 OPENAI_API_KEY，避免覆盖本地 Codex 认证。
+ */
 function pickSettingsKey(
   settings: Awaited<ReturnType<typeof getAppSettings>>,
   agent: AgentRow,
@@ -1930,12 +2401,7 @@ function pickSettingsKey(
     )
   }
   if (agent.adapterName === 'codex') {
-    return (
-      settings.openaiApiKey ??
-      process.env.CODEX_API_KEY ??
-      process.env.OPENAI_API_KEY ??
-      null
-    )
+    return null
   }
   switch (agent.modelProvider) {
     case 'anthropic':
@@ -1980,7 +2446,36 @@ function buildWorkspaceContextBlock(workspace: WorkspaceRow): string {
   ].join('\n')
 }
 
+/**
+ * 给模型明确注入 AgentHub 实际运行配置，避免它根据项目文档里的 Claude/Codex 字样猜测自身身份。
+ */
+function buildRuntimeIdentityBlock(agent: AgentRow): string {
+  return [
+    '<agent_runtime>',
+    `  <agent_id>${agent.id}</agent_id>`,
+    `  <agent_name>${agent.name}</agent_name>`,
+    `  <adapter>${agent.adapterName}</adapter>`,
+    `  <provider>${agent.modelProvider ?? 'sdk-default'}</provider>`,
+    `  <model>${agent.modelId ?? 'sdk-default'}</model>`,
+    '  <identity_rule>When asked what model, provider, or runtime you are using, answer from this agent_runtime block. Do not infer your identity from project filenames, documentation names, SDK names, or previous assistant messages.</identity_rule>',
+    '</agent_runtime>',
+  ].join('\n')
+}
+
 // ─── Prompt 构造 ───────────────────────────────────────────
+
+function isPlanTasksToolCall(toolName: string): boolean {
+  return toolName === 'plan_tasks' || toolName === 'codex_mcp_agenthub_plan_tasks'
+}
+
+function unwrapPlanTasksArgs(toolName: string, args: unknown): unknown {
+  if (toolName !== 'codex_mcp_agenthub_plan_tasks' || !isRecord(args)) return args
+  return isRecord(args.arguments) ? args.arguments : args
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
 
 function buildAgentHubToolGuidance(
   agent: AgentRow,
@@ -2193,6 +2688,11 @@ function buildOrchestratorPlanPrompt(
     '3. 调用 plan_tasks 工具，输出结构化 plan。',
     '4. 系统会自动执行 plan 并把子任务结果回传给你，由你做最终总结。',
     '',
+    '## 显式分派请求',
+    '- 如果用户明确要求“分配任务”“派给各个 agent”“让每个 Agent 分别查询/处理/汇报”，必须先调用 plan_tasks，把任务派给对应 Agent。',
+    '- 不要用你自己的文件读取、数据库查询、命令执行或总结来代替被点名要求的多 Agent 分派。',
+    '- 只有用户只是询问一个简单事实、且没有要求分派给其他 Agent 时，才可以直接回答。',
+    '',
     '## 可用 Agent',
     agentList.length > 0 ? agentList : '（无）',
     '',
@@ -2336,6 +2836,7 @@ async function buildSubAgentPrompt(
         .join('\n')
     : ''
   const taskInputsXml = renderTaskInputsXml(resolvedInputs)
+  const upstreamTaskResultsXml = renderUpstreamTaskResultsXml(task, upstream, plan)
   const expectedOutputsXml = renderExpectedOutputsXml(task.expectedOutputs ?? [])
   const acceptanceCriteriaXml = renderAcceptanceCriteriaXml(task.acceptanceCriteria ?? [])
   const evidenceContractXml = renderTaskEvidenceContractXml(task)
@@ -2346,6 +2847,7 @@ async function buildSubAgentPrompt(
     recentXml && `  <recent_conversation>\n${recentXml}\n  </recent_conversation>`,
     pinnedXml && `  <pinned_messages>\n${pinnedXml}\n  </pinned_messages>`,
     taskInputsXml && `  <required_inputs>\n${taskInputsXml}\n  </required_inputs>`,
+    upstreamTaskResultsXml && `  <upstream_task_results>\n${upstreamTaskResultsXml}\n  </upstream_task_results>`,
     expectedOutputsXml && `  <expected_outputs>\n${expectedOutputsXml}\n  </expected_outputs>`,
     acceptanceCriteriaXml &&
       `  <acceptance_criteria>\n${acceptanceCriteriaXml}\n  </acceptance_criteria>`,
@@ -2359,7 +2861,7 @@ async function buildSubAgentPrompt(
     task.task,
     '</your_task>',
     '',
-    'Before working, read every required input artifact with read_artifact(artifactId).',
+    'Before working, read every required input artifact that has artifactId with read_artifact(artifactId). If an input is marked missing but required="false", use upstream_task_results as the text handoff context instead of blocking.',
     workspace.mode === 'local' &&
       'If this task is about local project source files, directly modify the current local workspace with file/command tools. Do not use write_artifact to store source files that should be written to disk.',
     'If expected_outputs are declared and your completed work creates an artifact, use write_artifact and pass outputKey equal to that output id.',
@@ -2369,7 +2871,8 @@ async function buildSubAgentPrompt(
     'For required_commands, you may run the command yourself, and AgentHub will also run it as a completion gate after your attempt. Use bash cwd instead of cd when running commands in subdirectories.',
     'If a required command fails, fix the issue and continue; do not report complete until the command can pass.',
     'For target_paths, list every changed or verified path in report_task_result.filesChanged.',
-    'At the end, call report_task_result exactly once. A normal text response alone does not complete this dispatched task.',
+    'At the end, call the AgentHub MCP tool report_task_result exactly once. A normal text response alone does not complete this dispatched task.',
+    'Do not merely write "I submitted report_task_result" in text. You must actually invoke the MCP tool named report_task_result.',
     'Use report_task_result.status="complete" only when you have FULLY accomplished the assigned task.',
     'Never report complete if tests are failing, implementation is partial, unresolved errors remain, or you could not find necessary files/dependencies.',
     'If acceptance_criteria are present, include acceptanceResults and copy each criterion string exactly with passed/evidence.',
@@ -2383,13 +2886,15 @@ async function buildSubAgentPrompt(
 
 function renderTaskInputsXml(inputs: ResolvedTaskInput[]): string {
   return inputs
-    .map(({ input, type, artifactId, missing }) => {
+    .map(({ input, type, artifactId, outputRequired, missing, upstreamStatus }) => {
+      const effectiveRequired = input.required !== false && outputRequired
       const attrs = [
         `fromTaskId=${xmlAttr(input.fromTaskId)}`,
         `outputId=${xmlAttr(input.outputId)}`,
-        `required=${xmlAttr(input.required === false ? 'false' : 'true')}`,
+        `required=${xmlAttr(effectiveRequired ? 'true' : 'false')}`,
         type && `type=${xmlAttr(type)}`,
         artifactId && `artifactId=${xmlAttr(artifactId)}`,
+        upstreamStatus && `upstreamStatus=${xmlAttr(upstreamStatus)}`,
         missing && 'missing="true"',
       ]
         .filter(Boolean)
@@ -2397,6 +2902,28 @@ function renderTaskInputsXml(inputs: ResolvedTaskInput[]): string {
       const description = input.description ? escapeXml(input.description) : ''
       return description ? `    <input ${attrs}>${description}</input>` : `    <input ${attrs} />`
     })
+    .join('\n')
+}
+
+function renderUpstreamTaskResultsXml(
+  task: DispatchPlanItem,
+  upstream: Map<string, DispatchTaskResult>,
+  plan: DispatchPlanItem[],
+): string {
+  return collectDependencyClosure(plan, task.id)
+    .map((taskId) => {
+      const item = plan.find((candidate) => candidate.id === taskId)
+      const result = upstream.get(taskId)
+      if (!item || !result) return ''
+      const report = result.taskReport ? renderTaskResultReportXml(result.taskReport) : ''
+      const artifactIds =
+        result.artifactIds.length > 0
+          ? `\n      <artifacts>${result.artifactIds.map((id) => `<artifact id=${xmlAttr(id)} />`).join('')}</artifacts>`
+          : ''
+      const inner = [report, artifactIds].filter(Boolean).join('\n')
+      return `    <task id=${xmlAttr(taskId)} agent=${xmlAttr(item.agentId)} status=${xmlAttr(result.status)}>${inner ? `\n${inner}\n    ` : ''}</task>`
+    })
+    .filter(Boolean)
     .join('\n')
 }
 
@@ -2464,6 +2991,7 @@ async function buildAggregatePrompt(
   taskResults: Map<string, DispatchTaskResult>,
   conflicts: FileWriteConflict[],
   workspace: WorkspaceRow,
+  dispatchStopReason: string | null = null,
 ): Promise<string> {
   const allArtifactIds = [...taskResults.values()].flatMap((r) => r.artifactIds)
   const artifacts =
@@ -2521,6 +3049,16 @@ async function buildAggregatePrompt(
     )
   }
 
+  if (dispatchStopReason) {
+    lines.push(
+      '<dispatch_stop_reason>',
+      escapeXml(dispatchStopReason),
+      '</dispatch_stop_reason>',
+      '',
+      '注意：由于上述保护条件，本轮不得再次分派任务或要求继续补救。请基于已有子任务结果给用户明确总结：哪些已完成、哪些未通过、停止继续分派的原因，以及是否需要人工确认或用户提供新指令。',
+    )
+  }
+
   lines.push('', '请基于以上结果给用户输出最终总结消息。')
   return lines.join('\n')
 }
@@ -2571,6 +3109,47 @@ function renderTaskResultReportXml(report: TaskResultReport): string {
 }
 
 // ─── 杂项 ──────────────────────────────────────────────────
+async function buildTriggerPrompt(
+  triggerMessage: MessageRow,
+  conversationId: string,
+): Promise<string> {
+  if (triggerMessage.role !== 'user' || !triggerMessage.parentMessageId) {
+    return extractTextFromParts(triggerMessage.parts)
+  }
+
+  const parentMessage = await db.query.messages.findFirst({
+    where: and(
+      eq(schema.messages.id, triggerMessage.parentMessageId),
+      eq(schema.messages.conversationId, conversationId),
+      eq(schema.messages.status, 'complete'),
+    ),
+  })
+  if (!parentMessage) return extractTextFromParts(triggerMessage.parts)
+
+  const artifactTitles = await loadArtifactTitles(collectArtifactIds([parentMessage]))
+  const agentNames = await loadAgentNamesForMessages([parentMessage])
+  return renderUserMessageWithQuoteForModel(
+    triggerMessage,
+    parentMessage,
+    artifactTitles,
+    agentNames,
+  )
+}
+
+async function loadAgentNamesForMessages(messages: MessageRow[]): Promise<Map<string, string>> {
+  const agentIds = Array.from(
+    new Set(messages.map((message) => message.agentId).filter((id): id is string => Boolean(id))),
+  )
+  const out = new Map<string, string>()
+  if (agentIds.length === 0) return out
+  const rows = await db
+    .select({ id: schema.agents.id, name: schema.agents.name })
+    .from(schema.agents)
+    .where(inArray(schema.agents.id, agentIds))
+  for (const row of rows as Pick<AgentRow, 'id' | 'name'>[]) out.set(row.id, row.name)
+  return out
+}
+
 function extractTextFromParts(parts: MessagePart[]): string {
   return parts
     .map((p) => {

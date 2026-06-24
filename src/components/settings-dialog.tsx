@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Check,
   Clipboard,
+  Code2,
   Eye,
   EyeOff,
   FolderUp,
@@ -19,7 +20,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
@@ -34,10 +35,13 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import type { AppSettingsRow } from '@/db/schema'
 import {
   fetchAppSettings,
+  fetchCodexAuthStatus,
   fetchConnectionHints,
+  importLocalCodexAuth,
   regenerateMobileDeviceToken,
   updateAppSettings,
   type AppSettingsPatchBody,
+  type CodexAuthStatus,
   type ConnectionHint,
 } from '@/lib/api'
 import { subscribeUiCommand } from '@/lib/ui-command-events'
@@ -73,9 +77,14 @@ export function SettingsDialog({
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [hintsLoading, setHintsLoading] = useState(false)
+  const [codexAuthLoading, setCodexAuthLoading] = useState(false)
+  const [codexImportBusy, setCodexImportBusy] = useState(false)
   const [tokenBusy, setTokenBusy] = useState(false)
   const [restartRequired, setRestartRequired] = useState(false)
   const [connectionHints, setConnectionHints] = useState<ConnectionHint[]>([])
+  const [codexAuthStatus, setCodexAuthStatus] = useState<CodexAuthStatus | null>(null)
+  const [codexAuthError, setCodexAuthError] = useState<string | null>(null)
+  const [codexAuthNotice, setCodexAuthNotice] = useState<string | null>(null)
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null)
   const [tab, setTab] = useState('keys')
   const [form, setForm] = useState<SettingsForm>({
@@ -121,6 +130,35 @@ export function SettingsDialog({
       .catch((err) => console.error('[SettingsDialog] load failed', err))
       .finally(() => {
         if (!cancelled) setLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+
+    void Promise.resolve()
+      .then(() => {
+        if (!cancelled) {
+          setCodexAuthLoading(true)
+          setCodexAuthError(null)
+          setCodexAuthNotice(null)
+        }
+        return fetchCodexAuthStatus()
+      })
+      .then((status) => {
+        if (!cancelled) setCodexAuthStatus(status)
+      })
+      .catch((err) => {
+        console.error('[SettingsDialog] load codex auth failed', err)
+        if (!cancelled) setCodexAuthError(err instanceof Error ? err.message : String(err))
+      })
+      .finally(() => {
+        if (!cancelled) setCodexAuthLoading(false)
       })
 
     return () => {
@@ -242,6 +280,29 @@ export function SettingsDialog({
     }
   }
 
+  const handleImportCodexAuth = async () => {
+    if (codexImportBusy) return
+    setCodexImportBusy(true)
+    setCodexAuthError(null)
+    setCodexAuthNotice(null)
+    try {
+      const next = await importLocalCodexAuth()
+      setCodexAuthStatus(next)
+      setCodexAuthNotice(
+        next.hasLoginState
+          ? `已从 ~/.codex 同步 ${next.importedFiles.length} 个文件到 AgentHub CODEX_HOME。`
+          : '已执行导入，但尚未检测到 AgentHub 登录态。',
+      )
+      window.setTimeout(() => setCodexAuthNotice(null), 3200)
+    } catch (err) {
+      console.error('[SettingsDialog] import codex auth failed', err)
+      setCodexAuthError(err instanceof Error ? err.message : String(err))
+      setCodexAuthStatus(await fetchCodexAuthStatus().catch(() => codexAuthStatus))
+    } finally {
+      setCodexImportBusy(false)
+    }
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="grid max-h-[calc(100vh-2rem)] max-w-xl grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden">
@@ -261,6 +322,10 @@ export function SettingsDialog({
                 <TabsTrigger value="keys">
                   <KeyRound className="size-3.5" />
                   供应商 Key
+                </TabsTrigger>
+                <TabsTrigger value="codex">
+                  <Code2 className="size-3.5" />
+                  Codex
                 </TabsTrigger>
                 <TabsTrigger value="mobile">
                   <Smartphone className="size-3.5" />
@@ -348,6 +413,36 @@ export function SettingsDialog({
                   onEnable={() => void handleEnableCompanion()}
                   onDisable={() => void handleDisableCompanion()}
                   onRegenerateToken={() => void handleRegenerateToken()}
+                />
+              </TabsContent>
+
+              <TabsContent value="codex" className="mt-0 py-1">
+                <CodexAuthSettings
+                  status={codexAuthStatus}
+                  loading={codexAuthLoading}
+                  importBusy={codexImportBusy}
+                  error={codexAuthError}
+                  notice={codexAuthNotice}
+                  copiedValue={copiedUrl}
+                  onImport={() => void handleImportCodexAuth()}
+                  onRefresh={() => {
+                    setCodexAuthLoading(true)
+                    setCodexAuthError(null)
+                    setCodexAuthNotice(null)
+                    void fetchCodexAuthStatus()
+                      .then((status) => {
+                        setCodexAuthStatus(status)
+                        setCodexAuthNotice(
+                          status.hasLoginState
+                            ? '已刷新：AgentHub Codex 登录态已就绪。'
+                            : '已刷新：尚未检测到 AgentHub Codex 登录态。',
+                        )
+                        window.setTimeout(() => setCodexAuthNotice(null), 2400)
+                      })
+                      .catch((err) => setCodexAuthError(err instanceof Error ? err.message : String(err)))
+                      .finally(() => setCodexAuthLoading(false))
+                  }}
+                  onCopy={(value) => void handleCopyText(value)}
                 />
               </TabsContent>
 
@@ -602,6 +697,186 @@ function hintIcon(kind: ConnectionHint['kind']) {
     case 'local':
       return <Monitor className="size-4 flex-none text-muted-foreground" />
   }
+}
+
+function CodexAuthSettings({
+  status,
+  loading,
+  importBusy,
+  error,
+  notice,
+  copiedValue,
+  onImport,
+  onRefresh,
+  onCopy,
+}: {
+  status: CodexAuthStatus | null
+  loading: boolean
+  importBusy: boolean
+  error: string | null
+  notice: string | null
+  copiedValue: string | null
+  onImport: () => void
+  onRefresh: () => void
+  onCopy: (value: string) => void
+}) {
+  const loginCommand = status ? `CODEX_HOME=${shellQuote(status.codexHome)} codex login` : ''
+  const importCommand = status
+    ? `mkdir -p ${shellQuote(status.codexHome)} && cp ${shellQuote(`${status.sourceHome}/auth.json`)} ${shellQuote(`${status.codexHome}/auth.json`)}`
+    : ''
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-lg border bg-muted/20 p-3">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-medium">
+              {status?.hasLoginState ? (
+                <Check className="size-4 text-emerald-600" />
+              ) : (
+                <AlertTriangle className="size-4 text-amber-600" />
+              )}
+              Codex 登录态
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              AgentHub 使用隔离的 CODEX_HOME，避免污染本机 ~/.codex。全 Agent Codex 底座默认读取这里的登录态。
+            </p>
+          </div>
+          <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger
+                className={buttonVariants({ variant: 'outline', size: 'sm' })}
+                onClick={onRefresh}
+                disabled={loading || importBusy}
+              >
+                {loading ? <Loader2 className="mr-1.5 size-3.5 animate-spin" /> : <RotateCw className="mr-1.5 size-3.5" />}
+                {loading ? '刷新中…' : '刷新'}
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-72 whitespace-normal border border-border bg-background text-left text-foreground shadow-lg">
+                重新检测 AgentHub CODEX_HOME 和本机 ~/.codex 的登录态状态。
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        </div>
+
+        <div className="mt-3 grid gap-2 text-xs">
+          <StatusRow label="AgentHub CODEX_HOME" value={status?.codexHome ?? '加载中…'} />
+          <StatusRow label="本机 Codex 目录" value={status?.sourceHome ?? '加载中…'} />
+          <StatusRow
+            label="AgentHub 登录态"
+            value={status ? (status.hasLoginState ? '已就绪' : '未初始化') : '加载中…'}
+            tone={status?.hasLoginState ? 'ok' : 'warn'}
+          />
+          <StatusRow
+            label="本机 ~/.codex"
+            value={status ? (status.sourceHasLoginState ? '可导入' : '未发现 auth.json') : '加载中…'}
+            tone={status?.sourceHasLoginState ? 'ok' : 'warn'}
+          />
+          <StatusRow
+            label="已导入文件"
+            value={status?.importedFiles.length ? status.importedFiles.join(', ') : '无'}
+          />
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/40 dark:bg-red-950/30 dark:text-red-200">
+          {error}
+        </div>
+      )}
+
+      {notice && (
+        <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/40 dark:bg-emerald-950/30 dark:text-emerald-200">
+          {notice}
+        </div>
+      )}
+
+      <div className="grid gap-2 sm:grid-cols-2">
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger
+              className={buttonVariants({ variant: 'default' })}
+              onClick={onImport}
+              disabled={importBusy || loading || !status?.sourceHasLoginState}
+            >
+                {importBusy ? <Loader2 className="mr-1.5 size-3.5 animate-spin" /> : <FolderUp className="mr-1.5 size-3.5" />}
+                {importBusy ? '导入中…' : '从 ~/.codex 导入'}
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="max-w-72 whitespace-normal border border-border bg-background text-left text-foreground shadow-lg">
+              从本机 ~/.codex 复制 auth.json、config.toml、models_cache.json、installation_id 到 AgentHub 隔离 CODEX_HOME。
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger
+              className={buttonVariants({ variant: 'default' })}
+              onClick={() => loginCommand && onCopy(loginCommand)}
+              disabled={!loginCommand}
+            >
+                {copiedValue === loginCommand ? <Check className="mr-1.5 size-3.5" /> : <Clipboard className="mr-1.5 size-3.5" />}
+                {copiedValue === loginCommand ? '已复制' : '复制登录命令'}
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="max-w-72 whitespace-normal border border-border bg-background text-left text-foreground shadow-lg">
+              复制后到终端执行该命令，让 Codex 登录到 AgentHub 专用 CODEX_HOME，不污染本机 ~/.codex。
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      </div>
+
+      {status && !status.sourceHasLoginState && (
+        <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+          没有发现本机 <code className="font-mono">~/.codex/auth.json</code>。可以复制登录命令后在终端运行，让 Codex 直接登录到 AgentHub 隔离目录。
+        </div>
+      )}
+
+      {importCommand && (
+        <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+          <div className="mb-1 font-medium text-foreground">手动导入 auth.json</div>
+          <button
+            type="button"
+            onClick={() => onCopy(importCommand)}
+            className="block w-full truncate rounded bg-background px-2 py-1 text-left font-mono hover:bg-accent"
+            title={importCommand}
+          >
+            {importCommand}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function StatusRow({
+  label,
+  value,
+  tone,
+}: {
+  label: string
+  value: string
+  tone?: 'ok' | 'warn'
+}) {
+  return (
+    <div className="grid grid-cols-[108px_1fr] gap-2">
+      <span className="text-muted-foreground">{label}</span>
+      <span
+        className={
+          tone === 'ok'
+            ? 'font-mono text-emerald-700 dark:text-emerald-300'
+            : tone === 'warn'
+              ? 'font-mono text-amber-700 dark:text-amber-300'
+              : 'truncate font-mono'
+        }
+        title={value}
+      >
+        {value}
+      </span>
+    </div>
+  )
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 function KeyField({

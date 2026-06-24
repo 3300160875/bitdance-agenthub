@@ -15,7 +15,7 @@ export const AGENT_BUILDER_PROVIDER_DEFAULTS: Record<
 }
 
 export const CLAUDE_CODE_DEFAULT_MODEL = 'claude-opus-4-7'
-export const CODEX_DEFAULT_MODEL = 'gpt-5-codex'
+export const CODEX_DEFAULT_MODEL = ''
 
 export const AVAILABLE_AGENT_TOOLS = [
   'write_artifact',

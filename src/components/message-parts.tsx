@@ -13,6 +13,7 @@ import { artifactPreviewPath } from '@/lib/artifact-preview'
 import { deployConversationArtifact, fetchArtifact } from '@/lib/api'
 import { getToolDisplayName, isBashToolName } from '@/lib/tool-display'
 import { cn } from '@/lib/utils'
+import { splitRetryFailedTaskPrompt, type RetryFailedTaskDisplay } from '@/shared/retry-failed-task'
 import type { MessagePart } from '@/shared/types'
 import { useAppStore } from '@/stores/app-store'
 
@@ -126,14 +127,16 @@ function PartRenderer({
 // ─── Text ──────────────────────────────────────────────
 function TextPart({ content }: { content: string }) {
   if (!content) return null
-  // 把消息体里 <quoted_selection ...>...</quoted_selection> 块抠出来，渲染成卡片；
+  // 把消息体里 <retry_failed_task> / <quoted_selection> 这类内部 XML 块抠出来，渲染成卡片；
   // 剩余文本走 Markdown。规避了纯文本里裸 XML 显丑的问题。
-  const segments = splitQuotedSelections(content)
+  const segments = splitStructuredText(content)
   return (
     <div className="space-y-2">
       {segments.map((seg, i) =>
         seg.kind === 'quote' ? (
           <QuotedSelectionCard key={i} {...seg} />
+        ) : seg.kind === 'retry_failed_task' ? (
+          <RetryFailedTaskCard key={i} {...seg} />
         ) : (
           <Markdown key={i}>{seg.text}</Markdown>
         ),
@@ -153,7 +156,14 @@ interface PlainSegment {
   kind: 'plain'
   text: string
 }
-type Segment = QuotedSegment | PlainSegment
+type RetryFailedTaskSegment = { kind: 'retry_failed_task' } & RetryFailedTaskDisplay
+type Segment = QuotedSegment | PlainSegment | RetryFailedTaskSegment
+
+function splitStructuredText(content: string): Segment[] {
+  return splitRetryFailedTaskPrompt(content).flatMap((seg) =>
+    seg.kind === 'plain' ? splitQuotedSelections(seg.text) : [seg],
+  )
+}
 
 /** 把 <quoted_selection source=".." artifactId=".." filePath="..">...</quoted_selection> 块和普通文本切开。 */
 function splitQuotedSelections(content: string): Segment[] {
@@ -227,6 +237,69 @@ function QuotedSelectionCard({ source, artifactId, filePath, text }: QuotedSegme
       >
         {text}
       </pre>
+    </div>
+  )
+}
+
+function RetryFailedTaskCard({
+  originalUserRequest,
+  failedRunId,
+  failedAgentName,
+  error,
+}: RetryFailedTaskSegment) {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <div className="overflow-hidden rounded-lg border border-red-200 bg-gradient-to-br from-red-50 to-orange-50 text-xs shadow-sm dark:border-red-900/50 dark:from-red-950/30 dark:to-orange-950/20">
+      <div className="flex items-center gap-2 border-b border-red-200/70 bg-white/50 px-3 py-2 dark:border-red-900/40 dark:bg-white/5">
+        <span className="flex size-6 items-center justify-center rounded-full bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-200">
+          <XCircle className="size-3.5" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="font-medium text-red-800 dark:text-red-200">重试失败任务</div>
+          <div className="mt-0.5 truncate text-[11px] text-red-700/70 dark:text-red-200/60">
+            已注入上一轮失败上下文，要求 Orchestrator 从失败处继续
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setExpanded((value) => !value)}
+          className="rounded px-2 py-1 text-[11px] text-red-700/70 transition hover:bg-red-100 hover:text-red-800 dark:text-red-200/70 dark:hover:bg-red-900/40"
+        >
+          {expanded ? '收起' : '详情'}
+        </button>
+      </div>
+      <div className="space-y-2 px-3 py-2.5">
+        <div>
+          <div className="mb-1 text-[11px] font-medium text-muted-foreground">原始目标</div>
+          <div className="rounded-md bg-white/70 px-2.5 py-1.5 leading-relaxed text-foreground/90 dark:bg-black/20">
+            {originalUserRequest}
+          </div>
+        </div>
+        {expanded && (
+          <>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div>
+                <div className="mb-1 text-[11px] font-medium text-muted-foreground">失败 Agent</div>
+                <code className="block rounded-md bg-white/70 px-2.5 py-1.5 font-mono text-[11px] dark:bg-black/20">
+                  {failedAgentName ?? 'unknown'}
+                </code>
+              </div>
+              <div>
+                <div className="mb-1 text-[11px] font-medium text-muted-foreground">失败 Run</div>
+                <code className="block rounded-md bg-white/70 px-2.5 py-1.5 font-mono text-[11px] dark:bg-black/20">
+                  {failedRunId ?? 'unknown'}
+                </code>
+              </div>
+            </div>
+            <div>
+              <div className="mb-1 text-[11px] font-medium text-muted-foreground">失败原因</div>
+              <pre className="whitespace-pre-wrap break-words rounded-md bg-white/70 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-red-900 dark:bg-black/20 dark:text-red-100">
+                {error}
+              </pre>
+            </div>
+          </>
+        )}
+      </div>
     </div>
   )
 }

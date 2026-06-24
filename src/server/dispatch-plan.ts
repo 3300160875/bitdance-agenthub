@@ -326,6 +326,7 @@ export function validateDispatchPlan(
 
 export function compileDispatchPlan(plan: DispatchPlanItem[]): CompileDispatchPlanResult {
   const inferredDependencies: CompileDispatchPlanResult['inferredDependencies'] = []
+  const implicitOutputsByTaskId = collectImplicitInputOutputs(plan)
 
   const compiled = plan.map((task, index) => {
     const previousTasks = plan.slice(0, index)
@@ -346,6 +347,10 @@ export function compileDispatchPlan(plan: DispatchPlanItem[]): CompileDispatchPl
     }
 
     const item: DispatchPlanItem = { ...task }
+    const implicitOutputs = implicitOutputsByTaskId.get(task.id) ?? []
+    if (implicitOutputs.length > 0) {
+      item.expectedOutputs = [...(task.expectedOutputs ?? []), ...implicitOutputs]
+    }
     if (dependencies.length > 0) {
       item.dependsOn = dependencies
     } else {
@@ -364,6 +369,39 @@ export function compileDispatchPlan(plan: DispatchPlanItem[]): CompileDispatchPl
   })
 
   return { plan: compiled, inferredDependencies }
+}
+
+function collectImplicitInputOutputs(plan: DispatchPlanItem[]): Map<string, DispatchExpectedOutput[]> {
+  const byId = new Map(plan.map((task) => [task.id, task]))
+  const missingByTask = new Map<string, Set<string>>()
+
+  for (const task of plan) {
+    for (const input of task.inputs ?? []) {
+      const upstream = byId.get(input.fromTaskId)
+      if (!upstream) continue
+      const outputExists = (upstream.expectedOutputs ?? []).some(
+        (output) => output.id === input.outputId,
+      )
+      if (outputExists) continue
+      const missing = missingByTask.get(input.fromTaskId) ?? new Set<string>()
+      missing.add(input.outputId)
+      missingByTask.set(input.fromTaskId, missing)
+    }
+  }
+
+  const implicit = new Map<string, DispatchExpectedOutput[]>()
+  for (const [taskId, outputIds] of missingByTask) {
+    implicit.set(
+      taskId,
+      [...outputIds].map((id) => ({
+        id,
+        type: 'document',
+        required: false,
+        description: `Implicit text handoff inferred from downstream input "${id}". The upstream task may satisfy this through report_task_result or final text.`,
+      })),
+    )
+  }
+  return implicit
 }
 
 export function collectDependencyClosure(plan: DispatchPlanItem[], taskId: string): string[] {

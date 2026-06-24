@@ -8,6 +8,7 @@ import { askUserTool } from '@/server/tools/ask-user'
 import { deployArtifactTool } from '@/server/tools/deploy-artifact'
 import { deployWorkspaceTool } from '@/server/tools/deploy-workspace'
 import { fsListTool } from '@/server/tools/fs-list'
+import { planTasksTool } from '@/server/tools/plan-tasks'
 import { readArtifactTool } from '@/server/tools/read-artifact'
 import { reportTaskResultTool } from '@/server/tools/report-task-result'
 import type { ToolContext } from '@/server/tools/types'
@@ -22,6 +23,7 @@ const EXPOSED_TOOLS = {
   deploy_artifact: deployArtifactTool,
   deploy_workspace: deployWorkspaceTool,
   ask_user: askUserTool,
+  plan_tasks: planTasksTool,
   report_task_result: reportTaskResultTool,
   fs_list: fsListTool,
 }

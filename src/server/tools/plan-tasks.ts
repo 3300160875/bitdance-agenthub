@@ -22,7 +22,7 @@ const TaskSchema = z.object({
     .array(
       z.object({
         id: z.string().min(1),
-        type: z.enum(['web_app', 'document', 'image', 'ppt']),
+        type: z.enum(['web_app', 'document', 'image', 'ppt', 'diagram']),
         required: z.boolean().optional(),
         description: z.string().optional(),
       }),
@@ -115,7 +115,7 @@ export const planTasksTool: ToolDef = {
                   },
                   type: {
                     type: 'string',
-                    enum: ['web_app', 'document', 'image', 'ppt'],
+                    enum: ['web_app', 'document', 'image', 'ppt', 'diagram'],
                     description: 'Expected artifact type.',
                   },
                   required: {

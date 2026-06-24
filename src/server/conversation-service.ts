@@ -2,12 +2,12 @@ import { accessSync, constants, mkdirSync, statSync } from 'node:fs'
 import { rm as fsRm } from 'node:fs/promises'
 import path from 'node:path'
 
-import { and, desc, eq, gt, gte, inArray } from 'drizzle-orm'
+import { and, desc, eq, gt, gte, inArray, lt } from 'drizzle-orm'
 
 import { db, schema } from '@/db/client'
 import type { ConversationWithMeta, MessageRow } from '@/db/schema'
 import { PIN_LIMIT_PER_CONVERSATION } from '@/shared/constants'
-import type { MessagePart } from '@/shared/types'
+import type { CodexPermissionMode, MessagePart } from '@/shared/types'
 
 import { clearClaudeCodeSession, clearCodexSession } from './adapters/session-store'
 import {
@@ -16,6 +16,7 @@ import {
   type DeployCommandResult,
 } from './deploy-command-service'
 import { eventBus } from './event-bus'
+import { buildFailedTaskRetryPrompt } from './failed-task-retry'
 import {
   newConversationId,
   newMessageId,
@@ -163,6 +164,7 @@ export async function createConversation(args: CreateConversationArgs): Promise<
     archived: false,
     pinnedAt: null,
     fsWriteApprovalMode: 'review',
+    codexPermissionMode: 'danger-full-access',
     createdAt: now,
     updatedAt: now,
     workspaceMode,
@@ -405,6 +407,25 @@ export async function setConversationApprovalMode(
     .where(eq(schema.conversations.id, conversationId))
 
   return withWorkspaceMeta({ ...conv, fsWriteApprovalMode: mode, updatedAt: now })
+}
+
+// ─── 设置 Codex SDK 权限模式 ─────────────────────────────
+export async function setConversationCodexPermissionMode(
+  conversationId: string,
+  mode: CodexPermissionMode,
+): Promise<ConversationWithMeta> {
+  const conv = await db.query.conversations.findFirst({
+    where: eq(schema.conversations.id, conversationId),
+  })
+  if (!conv) throw new Error(`Conversation not found: ${conversationId}`)
+
+  const now = Date.now()
+  await db
+    .update(schema.conversations)
+    .set({ codexPermissionMode: mode, updatedAt: now })
+    .where(eq(schema.conversations.id, conversationId))
+
+  return withWorkspaceMeta({ ...conv, codexPermissionMode: mode, updatedAt: now })
 }
 
 // ─── 书签消息（UI 导航用，不影响 LLM 上下文）────────────────
@@ -656,6 +677,118 @@ export async function sendMessage(args: SendMessageArgs): Promise<SendMessageRes
   return { messageId, runIds }
 }
 
+export interface RetryFailedTaskResult {
+  message: MessageRow
+  runIds: string[]
+}
+
+export async function retryFailedTaskMessage(
+  conversationId: string,
+  failedMessageId: string,
+): Promise<RetryFailedTaskResult> {
+  const failedMessage = await db.query.messages.findFirst({
+    where: and(
+      eq(schema.messages.id, failedMessageId),
+      eq(schema.messages.conversationId, conversationId),
+    ),
+  })
+  if (!failedMessage) throw new Error(`Message not found: ${failedMessageId}`)
+  if (failedMessage.status !== 'error') {
+    throw new Error('Only failed agent messages can be retried')
+  }
+
+  const conv = await db.query.conversations.findFirst({
+    where: eq(schema.conversations.id, conversationId),
+  })
+  if (!conv) throw new Error(`Conversation not found: ${conversationId}`)
+
+  const failedRun = failedMessage.runId
+    ? await db.query.agentRuns.findFirst({
+        where: and(
+          eq(schema.agentRuns.id, failedMessage.runId),
+          eq(schema.agentRuns.conversationId, conversationId),
+        ),
+      })
+    : null
+  if (!failedRun) throw new Error(`Failed run not found for message: ${failedMessageId}`)
+  if (!failedMessage.agentId) throw new Error('Failed message has no agent id')
+  const failedAgent = failedMessage.agentId
+    ? await db.query.agents.findFirst({ where: eq(schema.agents.id, failedMessage.agentId) })
+    : null
+  if (!failedAgent?.isOrchestrator) {
+    throw new Error('Only failed Orchestrator dispatch runs can be resumed from failed node')
+  }
+
+  const originalUser = await db.query.messages.findFirst({
+    where: and(
+      eq(schema.messages.conversationId, conversationId),
+      eq(schema.messages.role, 'user'),
+      lt(schema.messages.createdAt, failedMessage.createdAt),
+    ),
+    orderBy: [desc(schema.messages.createdAt)],
+  })
+
+  const retryPrompt = buildFailedTaskRetryPrompt({
+    originalUserRequest: originalUser ? extractTextFromParts(originalUser.parts) : '',
+    failedMessageId: failedMessage.id,
+    failedRunId: failedMessage.runId,
+    failedAgentName: failedAgent?.name ?? null,
+    failedRunError: failedRun?.error ?? null,
+    failedMessageText: extractTextFromParts(failedMessage.parts),
+  })
+
+  const now = Date.now()
+  const messageId = newMessageId()
+  const parts: MessagePart[] = [{ type: 'text', content: retryPrompt }]
+  await db.insert(schema.messages).values({
+    id: messageId,
+    conversationId,
+    role: 'user',
+    parts,
+    status: 'complete',
+    mentionedAgentIds: [],
+    parentMessageId: failedMessage.id,
+    createdAt: now,
+  })
+  await db
+    .update(schema.conversations)
+    .set({ updatedAt: now })
+    .where(eq(schema.conversations.id, conversationId))
+
+  const message: MessageRow = {
+    id: messageId,
+    conversationId,
+    role: 'user',
+    agentId: null,
+    parts,
+    status: 'complete',
+    parentMessageId: failedMessage.id,
+    mentionedAgentIds: [],
+    runId: null,
+    usage: null,
+    createdAt: now,
+  }
+  eventBus.publish({
+    type: 'message.added',
+    conversationId,
+    timestamp: now,
+    message,
+  })
+
+  const { AgentRunner } = await getAgentRunner()
+  const { runId } = AgentRunner.run({
+    agentId: failedMessage.agentId,
+    conversationId,
+    triggerMessageId: messageId,
+    resumeDispatchRunId: failedRun.id,
+  })
+
+  return {
+    message,
+    runIds: [runId],
+  }
+}
+
 /**
  * 对话式修改待审计划：把用户的自然语言反馈作为一条 user 消息落库并广播（进对话、跨端可见），
  * 再交回正在 await 的 Orchestrator run 重排。不触发新 run（现有 run 会自己续上并发出新 plan）。
@@ -726,6 +859,14 @@ function decideResponders(
   // 群聊无 @ 时：交给群里的 Orchestrator
   const orchestrator = agentsInConv.find((a) => a.isOrchestrator)
   return orchestrator ? [orchestrator.id] : []
+}
+
+function extractTextFromParts(parts: MessagePart[]): string {
+  return parts
+    .filter((part) => part.type === 'text')
+    .map((part) => (part.type === 'text' ? part.content : ''))
+    .join('\n')
+    .trim()
 }
 
 // ─── 中止 run ────────────────────────────────────────────
