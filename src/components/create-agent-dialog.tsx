@@ -504,7 +504,7 @@ export function CreateAgentDialog({
                         value={modelId}
                         onChange={(e) => setModelId(e.target.value)}
                         placeholder={
-                          adapterKind === 'claude-code' ? CLAUDE_CODE_DEFAULT_MODEL : CODEX_DEFAULT_MODEL
+                          adapterKind === 'claude-code' ? CLAUDE_CODE_DEFAULT_MODEL : 'SDK 默认'
                         }
                         className="font-mono text-xs"
                       />
@@ -516,7 +516,7 @@ export function CreateAgentDialog({
                           </>
                         ) : (
                           <>
-                            Codex 模型 id，例 <code className="font-mono">gpt-5-codex</code>。留空走 SDK 默认。
+                            Codex 模型 id。当前本地 ChatGPT/Codex 登录态建议留空，走 SDK 默认模型。
                           </>
                         )}
                       </div>
@@ -651,10 +651,16 @@ export function CreateAgentDialog({
               </TabsContent>
 
               <TabsContent value="toolsPrompt" className="mt-0 space-y-3 py-1">
-                {adapterKind === 'custom' ? (
+                {adapterKind !== 'claude-code' ? (
                   <div className="grid grid-cols-[80px_1fr] items-start gap-3">
                     <Label>工具集</Label>
                     <div className="space-y-2">
+                      {adapterKind === 'codex' && (
+                        <div className="rounded-md border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+                          这里控制 AgentHub MCP 工具白名单，例如 artifact、deploy、ask_user、plan_tasks。
+                          Codex 原生命令 / 文件修改能力不由这些勾选项控制，而由会话里的 Codex 权限模式控制。
+                        </div>
+                      )}
                       <div className="grid grid-cols-2 gap-1.5">
                         {TOOL_PRESETS.map((preset) => {
                           const active = isPresetActive(preset.tools)
@@ -708,17 +714,8 @@ export function CreateAgentDialog({
                   <div className="grid grid-cols-[80px_1fr] items-start gap-3">
                     <Label>工具集</Label>
                     <div className="rounded-md border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
-                      {adapterKind === 'claude-code' ? (
-                        <>
-                          Claude Code agent 使用 SDK 内置工具集：Bash / Read / Write / Edit / Grep / Glob /
-                          WebFetch / WebSearch / Task / TodoWrite 等。审批 / 沙箱 / 黑名单仍由 AgentHub 接管。
-                        </>
-                      ) : (
-                        <>
-                          Codex agent 使用 Codex SDK 内置的本地命令、文件修改、MCP 调用和计划事件。
-                          Review 模式下以只读沙箱运行；Auto 模式下允许 workspace-write。运行时使用 AgentHub 隔离配置，不读取本机 ~/.codex。
-                        </>
-                      )}
+                      Claude Code agent 使用 SDK 内置工具集：Bash / Read / Write / Edit / Grep / Glob /
+                      WebFetch / WebSearch / Task / TodoWrite 等。审批 / 沙箱 / 黑名单仍由 AgentHub 接管。
                     </div>
                   </div>
                 )}

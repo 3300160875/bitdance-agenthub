@@ -6,6 +6,7 @@ import {
   deleteConversation,
   renameConversation,
   setConversationApprovalMode,
+  setConversationCodexPermissionMode,
   toggleArchiveConversation,
   togglePinConversation,
 } from '@/server/conversation-service'
@@ -30,6 +31,7 @@ const PatchBody = z
     addAgentIds: z.array(z.string()).min(1).optional(),
     title: z.string().min(1).max(100).optional(),
     fsWriteApprovalMode: z.enum(['auto', 'review']).optional(),
+    codexPermissionMode: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
     togglePin: z.literal(true).optional(),
     toggleArchive: z.literal(true).optional(),
   })
@@ -38,11 +40,12 @@ const PatchBody = z
       d.addAgentIds !== undefined ||
       d.title !== undefined ||
       d.fsWriteApprovalMode !== undefined ||
+      d.codexPermissionMode !== undefined ||
       d.togglePin !== undefined ||
       d.toggleArchive !== undefined,
     {
       message:
-        'At least one of addAgentIds / title / fsWriteApprovalMode / togglePin / toggleArchive is required',
+        'At least one of addAgentIds / title / fsWriteApprovalMode / codexPermissionMode / togglePin / toggleArchive is required',
     },
   )
 
@@ -67,6 +70,9 @@ export async function PATCH(req: NextRequest, ctx: RouteContext) {
     }
     if (parsed.data.fsWriteApprovalMode !== undefined) {
       conversation = await setConversationApprovalMode(id, parsed.data.fsWriteApprovalMode)
+    }
+    if (parsed.data.codexPermissionMode !== undefined) {
+      conversation = await setConversationCodexPermissionMode(id, parsed.data.codexPermissionMode)
     }
     if (parsed.data.togglePin) {
       conversation = await togglePinConversation(id)

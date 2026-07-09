@@ -62,6 +62,7 @@ const DDL: string[] = [
     archived INTEGER NOT NULL DEFAULT 0,
     pinned_at INTEGER,
     fs_write_approval_mode TEXT NOT NULL DEFAULT 'review',
+    codex_permission_mode TEXT NOT NULL DEFAULT 'danger-full-access',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -177,6 +178,7 @@ function ensureSchema(sqlite: Database.Database): void {
   safeAlter(sqlite, `ALTER TABLE app_settings ADD COLUMN deployment_publish_enabled INTEGER NOT NULL DEFAULT 0`)
   safeAlter(sqlite, `ALTER TABLE app_settings ADD COLUMN deployment_publish_dir TEXT`)
   safeAlter(sqlite, `ALTER TABLE app_settings ADD COLUMN deployment_public_base_url TEXT`)
+  safeAlter(sqlite, `ALTER TABLE conversations ADD COLUMN codex_permission_mode TEXT NOT NULL DEFAULT 'danger-full-access'`)
 }
 
 function safeAlter(sqlite: Database.Database, stmt: string): void {
@@ -235,11 +237,18 @@ function ensureBuiltinAgents(sqlite: Database.Database): void {
 
 function upgradeBuiltinAgents(sqlite: Database.Database): void {
   const rows = sqlite
-    .prepare('SELECT id, tool_names, system_prompt FROM agents WHERE is_builtin = 1')
-    .all() as { id: string; tool_names: string; system_prompt: string }[]
+    .prepare('SELECT id, tool_names, system_prompt, adapter_name, model_provider, model_id FROM agents WHERE is_builtin = 1')
+    .all() as {
+      id: string
+      tool_names: string
+      system_prompt: string
+      adapter_name: string
+      model_provider: string | null
+      model_id: string | null
+    }[]
 
   const update = sqlite.prepare(
-    'UPDATE agents SET tool_names = ?, system_prompt = ? WHERE id = ? AND is_builtin = 1',
+    'UPDATE agents SET tool_names = ?, system_prompt = ?, adapter_name = ?, model_provider = ?, model_id = ? WHERE id = ? AND is_builtin = 1',
   )
 
   for (const row of rows) {
@@ -296,7 +305,20 @@ function upgradeBuiltinAgents(sqlite: Database.Database): void {
       changed = true
     }
 
-    if (changed) update.run(JSON.stringify(toolNames), systemPrompt, row.id)
+    const builtin = BUILTIN_AGENTS.find((agent) => agent.id === row.id)
+    const adapterName = builtin?.adapterName ?? row.adapter_name
+    const modelProvider = builtin?.modelProvider ?? row.model_provider
+    const modelId = builtin?.modelId ?? row.model_id
+    if (
+      builtin &&
+      (row.adapter_name !== adapterName ||
+        row.model_provider !== modelProvider ||
+        row.model_id !== modelId)
+    ) {
+      changed = true
+    }
+
+    if (changed) update.run(JSON.stringify(toolNames), systemPrompt, adapterName, modelProvider, modelId, row.id)
   }
 }
 

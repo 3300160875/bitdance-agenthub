@@ -97,6 +97,8 @@ export type PptLayout =
 
 export type PptTone = 'neutral' | 'positive' | 'negative' | 'info' | 'warning'
 
+export type CodexPermissionMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+
 export type PptBlock =
   | { type: 'heading'; text: string; level?: 1 | 2 }
   | { type: 'paragraph'; text: string }

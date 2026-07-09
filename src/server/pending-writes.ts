@@ -1,9 +1,9 @@
-import type { WorkspaceRow } from '@/db/schema'
 import type { PendingWrite } from '@/shared/types'
 
 import { eventBus } from './event-bus'
 import { writeFileInWorkspace } from './fs-service'
 import { newPendingWriteId } from './ids'
+import type { WorkspaceLike } from './workspace-utils'
 
 /**
  * Agent fs_write 审批中心（仅 review 模式下走这里）。
@@ -16,7 +16,7 @@ import { newPendingWriteId } from './ids'
 
 interface PendingEntry {
   write: PendingWrite
-  workspace: WorkspaceRow
+  workspace: WorkspaceLike
   resolver: ((decision: { applied: boolean }) => void) | null
   /** true = approve 时不调 writeFileInWorkspace（写盘由调用方负责，如 Claude Code SDK 内置 Edit/Write）。 */
   skipWrite: boolean
@@ -33,7 +33,7 @@ class PendingWritesStore {
     absolutePath: string
     oldContent: string | null
     newContent: string
-    workspace: WorkspaceRow
+    workspace: WorkspaceLike
     /** 默认 false：approve 时调 writeFileInWorkspace 自己写盘（适用 AgentHub 自带 fs_write 工具）。
      *  true：approve 后不写盘，仅 resolver 通知调用方放行（适用 ClaudeCodeAdapter，SDK 自己写）。 */
     skipWrite?: boolean

@@ -43,7 +43,7 @@ type ModelProvider = 'anthropic' | 'openai' | 'deepseek' | 'volcano-ark' | 'open
 - `adapterName === 'custom'` 时 `modelProvider` 和 `modelId` 必填
 - `modelProvider === 'openai-compatible'` 时 `apiKey` 与 `apiBaseUrl` 必填；`apiBaseUrl` 必须是 OpenAI Chat Completions 兼容 endpoint（例如通义千问 compatible-mode、智谱、MiniMax、OpenRouter、SiliconFlow 等兼容地址）
 - `adapterName === 'claude-code'` 时 `modelProvider` 忽略；`modelId` 可选（默认走 SDK 默认模型 `claude-opus-4-7`）；`toolNames` 强制 `[]`（Claude Code 用 SDK 内置工具集，详见 Spec 07）
-- `adapterName === 'codex'` 时 `modelProvider` 忽略；`modelId` 可选（默认 `gpt-5-codex`）；`toolNames` 强制 `[]`（Codex 用 SDK 内置工具集，详见 Spec 05）；`apiBaseUrl` 必须是 Codex/Responses 兼容 endpoint
+- `adapterName === 'codex'` 时 `modelProvider` 忽略；`modelId` 可选，`NULL` 表示不向 Codex SDK 传 model、使用当前 Codex 登录态 / 后端的 SDK 默认模型；`toolNames` 仍用于控制 AgentHub MCP 工具白名单（如 `plan_tasks` / `write_artifact` / `deploy_workspace` / `ask_user`），Codex 原生命令与文件能力由会话 `codexPermissionMode` 控制；`apiBaseUrl` 必须是 Codex/Responses 兼容 endpoint
 - `apiKey` / `apiBaseUrl` 是 per-agent 凭据：`apiBaseUrl` 非空时，`apiKey` 作为对应 SDK / endpoint 的 token；Claude Code、Codex、Custom openai-compatible 的 Base URL 协议不相同，Chat Completions-only provider 走 Custom adapter
 - `isBuiltin: true` 的 Agent 不可删除但可修改配置（详见 Spec 10）
 - 删除 Agent 不级联删除使用它的 Conversation；前端应展示「已停用 Agent」灰态
@@ -133,11 +133,11 @@ interface Artifact {
   createdAt: number
 }
 
-type ArtifactType = 'web_app' | 'code_file' | 'diff' | 'document' | 'image'
+type ArtifactType = 'web_app' | 'code_file' | 'diff' | 'document' | 'image' | 'ppt' | 'diagram'
 ```
 
 **存储策略**（详见 Spec 04）：
-- `web_app` / `diff` / `document` / `image` 的 content 存 DB
+- `web_app` / `diff` / `document` / `image` / `ppt` / `diagram` 的 content 存 DB
 - `code_file` 的 content 仅记 workspace 内相对路径，文件本体在 workspace 磁盘
 
 **约束**：

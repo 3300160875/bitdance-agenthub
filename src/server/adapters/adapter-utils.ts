@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import path from 'node:path'
 
 import { IS_WINDOWS } from '@/server/platform'
@@ -32,11 +32,19 @@ export function buildCodexChildProcessEnv(): Record<string, string> {
     }
   }
 
-  const codexHome = path.join(getAgentHubDataDir(), 'codex-home')
+  const codexHome = getCodexHomeDir()
   mkdirSync(codexHome, { recursive: true })
   env.CODEX_HOME = codexHome
   env.CODEX_SQLITE_HOME = codexHome
   return env
+}
+
+export function getCodexHomeDir(): string {
+  return path.join(getAgentHubDataDir(), 'codex-home')
+}
+
+export function hasCodexLoginState(codexHome = getCodexHomeDir()): boolean {
+  return existsSync(path.join(codexHome, 'auth.json'))
 }
 
 export function isAbortLikeError(err: unknown, signal: AbortSignal): boolean {

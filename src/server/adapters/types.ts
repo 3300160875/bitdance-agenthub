@@ -1,6 +1,13 @@
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
 
-import type { AdapterName, ModelProvider, StreamEvent } from '@/shared/types'
+import type {
+  AdapterName,
+  ArtifactRecord,
+  CodexPermissionMode,
+  ModelProvider,
+  StreamEvent,
+} from '@/shared/types'
+import type { WorkspaceLike } from '@/server/workspace-utils'
 
 /**
  * AgentPlatformAdapter — 屏蔽不同 Agent 平台（Claude Code / Codex / Custom / Mock）
@@ -25,6 +32,15 @@ export interface AdapterInput {
   /** 工作目录绝对路径 */
   workspacePath: string
 
+  /** Workspace boundary context prepared by AgentRunner; adapters must not query DB for it. */
+  workspace: WorkspaceLike
+
+  /** Conversation file-write approval mode prepared by AgentRunner. */
+  fsWriteApprovalMode: 'auto' | 'review'
+
+  /** Conversation Codex sandbox mode prepared by AgentRunner. */
+  codexPermissionMode: CodexPermissionMode
+
   /** 系统提示，已注入 `<workspace_info>` 块。所有 adapter 共用。 */
   systemPrompt: string
 
@@ -38,15 +54,30 @@ export interface AdapterInput {
   /** 该 agent 选择的模型 id。所有 adapter 共用：
    *  - CustomAgentAdapter: 必填（OpenAI 兼容协议的 model 字段）
    *  - ClaudeCodeAdapter: 可选，null 时 adapter 走 SDK 默认（如 'claude-opus-4-7'）
-   *  - CodexAdapter: 可选，null 时 adapter 走 SDK 默认（如 'gpt-5-codex'） */
+   *  - CodexAdapter: 可选，null 时不传 model，让当前 Codex 登录态/后端选择默认模型 */
   modelId: string | null
 
   /** 当前 run 可用的工具名列表。AgentRunner 已经做完 override 选择，adapter 直接用。
    *  Claude Code adapter 会忽略此字段（用 SDK preset 工具集）。 */
   toolNames: string[]
 
+  /**
+   * SDK adapter 是否禁用跨 run 线程续接。
+   * Orchestrator 分派的子任务已经带隔离上下文，继续复用旧 SDK thread 会把历史无限滚大。
+   */
+  disableSessionResume?: boolean
+
+  /**
+   * 仅 Codex adapter 使用：覆盖本次 run 的沙箱权限。
+   * Orchestrator 的 plan / aggregate 阶段必须只读，避免 Codex 原生 shell/file tools 绕过 AgentHub 分派。
+   */
+  codexPermissionModeOverride?: CodexPermissionMode
+
   /** 触发消息的附件（图片 / 文件），adapter 决定是否注入到 LLM content */
   attachments?: AdapterAttachment[]
+
+  /** Artifact lookup prepared by AgentRunner so adapters do not depend on persistence. */
+  loadArtifact?: (artifactId: string) => Promise<ArtifactRecord | null>
 
   /**
    * 跨 run 对话历史（OpenAI ChatMessage 格式），不含当前触发消息。

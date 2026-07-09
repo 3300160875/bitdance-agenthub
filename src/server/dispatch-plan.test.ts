@@ -336,6 +336,28 @@ describe('compileDispatchPlan', () => {
     expect(plan[1].dependsOn).toEqual(['t1'])
     expect(() => validateDispatchPlan(plan, agents, 'ag_orchestrator')).not.toThrow()
   })
+
+  it('adds implicit document outputs referenced by downstream inputs', () => {
+    const { plan } = compileDispatchPlan([
+      task('t_codex_tech_scout', 'ag_reviewer', undefined, '检查当前实现并输出技术侦察结论。'),
+      {
+        ...task('t3_frontend_remediate', 'ag_frontend'),
+        inputs: [{ fromTaskId: 't_codex_tech_scout', outputId: 'tech_scout' }],
+      },
+    ])
+
+    expect(plan[0].expectedOutputs).toEqual([
+      {
+        id: 'tech_scout',
+        type: 'document',
+        required: false,
+        description:
+          'Implicit text handoff inferred from downstream input "tech_scout". The upstream task may satisfy this through report_task_result or final text.',
+      },
+    ])
+    expect(plan[1].dependsOn).toEqual(['t_codex_tech_scout'])
+    expect(() => validateDispatchPlan(plan, agents, 'ag_orchestrator')).not.toThrow()
+  })
 })
 
 describe('collectDependencyClosure', () => {

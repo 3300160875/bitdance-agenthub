@@ -13,19 +13,30 @@ const token = requireEnv('AGENTHUB_INTERNAL_TOOL_TOKEN')
 const conversationId = requireEnv('AGENTHUB_CONVERSATION_ID')
 const agentId = requireEnv('AGENTHUB_AGENT_ID')
 const runId = requireEnv('AGENTHUB_RUN_ID')
+const allowedTools = new Set(
+  (process.env.AGENTHUB_ALLOWED_TOOLS ?? '')
+    .split(',')
+    .map((tool) => tool.trim())
+    .filter(Boolean),
+)
 
-server.registerTool(
+function registerTool(name, config, handler) {
+  if (allowedTools.size > 0 && !allowedTools.has(name)) return
+  server.registerTool(name, config, handler)
+}
+
+registerTool(
   'write_artifact',
   {
     description:
       'Create a previewable AgentHub artifact in the current conversation. Use web_app for HTML/CSS/JS bundles that should appear as preview cards.',
     inputSchema: {
-      type: z.enum(['web_app', 'document', 'image', 'ppt']),
+      type: z.enum(['web_app', 'document', 'image', 'ppt', 'diagram']),
       title: z.string(),
       content: z
         .unknown()
         .describe(
-          'Artifact body as a JSON OBJECT, NOT a JSON-stringified string. web_app: { files: { "index.html": "..." }, entry: "index.html" }. document: { format: "markdown", content: "..." }. image: { url, alt }.',
+          'Artifact body as a JSON OBJECT, NOT a JSON-stringified string. web_app: { files: { "index.html": "..." }, entry: "index.html" }. document: { format: "markdown", content: "..." }. image: { url, alt }. diagram: { syntax: "mermaid", source: "flowchart TD..." }.',
         ),
       outputKey: z
         .string()
@@ -37,7 +48,7 @@ server.registerTool(
   async (args) => callAgentHubTool('write_artifact', args),
 )
 
-server.registerTool(
+registerTool(
   'read_artifact',
   {
     description: 'Read the full content of an existing AgentHub artifact by id.',
@@ -48,7 +59,7 @@ server.registerTool(
   async (args) => callAgentHubTool('read_artifact', args),
 )
 
-server.registerTool(
+registerTool(
   'fs_list',
   {
     description:
@@ -60,7 +71,7 @@ server.registerTool(
   async (args) => callAgentHubTool('fs_list', args),
 )
 
-server.registerTool(
+registerTool(
   'deploy_artifact',
   {
     description:
@@ -72,7 +83,7 @@ server.registerTool(
   async (args) => callAgentHubTool('deploy_artifact', args),
 )
 
-server.registerTool(
+registerTool(
   'deploy_workspace',
   {
     description:
@@ -86,7 +97,7 @@ server.registerTool(
   async (args) => callAgentHubTool('deploy_workspace', args),
 )
 
-server.registerTool(
+registerTool(
   'ask_user',
   {
     description:
@@ -117,7 +128,64 @@ server.registerTool(
   async (args) => callAgentHubTool('ask_user', args),
 )
 
-server.registerTool(
+registerTool(
+  'plan_tasks',
+  {
+    description:
+      'Decompose the user request into sub-tasks and dispatch them to other agents in this group. Output a complete plan in a single call; do not call this tool multiple times.',
+    inputSchema: {
+      reasoning: z.string(),
+      tasks: z
+        .array(
+          z.object({
+            id: z.string(),
+            agentId: z.string(),
+            task: z.string(),
+            taskKind: z.enum(['code', 'test', 'review', 'design', 'doc', 'analysis']).optional(),
+            dependsOn: z.array(z.string()).optional(),
+            expectedOutputs: z
+              .array(
+                z.object({
+                  id: z.string(),
+                  type: z.enum(['web_app', 'document', 'image', 'ppt', 'diagram']),
+                  required: z.boolean().optional(),
+                  description: z.string().optional(),
+                }),
+              )
+              .optional(),
+            inputs: z
+              .array(
+                z.object({
+                  fromTaskId: z.string(),
+                  outputId: z.string(),
+                  required: z.boolean().optional(),
+                  description: z.string().optional(),
+                }),
+              )
+              .optional(),
+            acceptanceCriteria: z.array(z.string()).optional(),
+            targetPaths: z.array(z.string()).optional(),
+            expectedWorkspaceChanges: z.array(z.string()).optional(),
+            requiredCommands: z
+              .array(
+                z.object({
+                  command: z.string(),
+                  description: z.string().optional(),
+                  cwd: z.string().optional(),
+                  timeoutMs: z.number().int().positive().optional(),
+                }),
+              )
+              .optional(),
+            requiredEvidence: z.array(z.string()).optional(),
+          }),
+        )
+        .min(1),
+    },
+  },
+  async (args) => callAgentHubTool('plan_tasks', args),
+)
+
+registerTool(
   'report_task_result',
   {
     description:

@@ -10,9 +10,7 @@ import {
   type ThreadOptions,
   type Usage,
 } from '@openai/codex-sdk'
-import { eq } from 'drizzle-orm'
 
-import { db, schema } from '@/db/client'
 import { getInternalToolToken } from '@/server/internal-tool-auth'
 import { newMessageId, newToolCallId } from '@/server/ids'
 import {
@@ -20,17 +18,20 @@ import {
   isCodexResponsesMissingErrorMessage,
   validateCodexBaseUrl,
 } from '@/shared/codex-compat'
-import type { ArtifactRecord, DeployStatusRecord, StreamEvent } from '@/shared/types'
+import type { DeployStatusRecord, StreamEvent } from '@/shared/types'
 
+import { hasArtifactId, isDeployStatusRecord } from './adapter-guards'
 import {
   buildCodexChildProcessEnv,
   createAdapterEvent,
+  getCodexHomeDir,
+  hasCodexLoginState,
   isAbortLikeError,
 } from './adapter-utils'
 import { adapterSessionKey, codexSessions } from './session-store'
 import type { AdapterInput, AgentPlatformAdapter } from './types'
 
-const DEFAULT_MODEL = 'gpt-5-codex'
+const DEFAULT_MODEL_LABEL = 'sdk-default'
 
 export class CodexAdapter implements AgentPlatformAdapter {
   readonly name = 'codex' as const
@@ -49,14 +50,18 @@ export class CodexAdapter implements AgentPlatformAdapter {
       runId: input.runId,
     })
 
-    const conv = await db.query.conversations.findFirst({
-      where: eq(schema.conversations.id, input.conversationId),
-    })
-    const approvalMode = conv?.fsWriteApprovalMode ?? 'review'
-    const sandboxMode: SandboxMode = approvalMode === 'auto' ? 'workspace-write' : 'read-only'
+    const permissionMode = input.codexPermissionModeOverride ?? input.codexPermissionMode
+    const sandboxMode: SandboxMode = permissionMode
     const approvalPolicy: ApprovalMode = 'never'
 
     const codexEnv = buildCodexChildProcessEnv()
+    if (!input.apiKey && !hasCodexLoginState(codexEnv.CODEX_HOME ?? getCodexHomeDir())) {
+      throw new Error(
+        `Codex login state not found in ${codexEnv.CODEX_HOME ?? getCodexHomeDir()}. ` +
+          'Import your local ~/.codex credentials into AgentHub or run codex login with this CODEX_HOME. ' +
+          'If you want API-key mode, set apiKey explicitly on the Codex agent.',
+      )
+    }
     const codex = new Codex({
       apiKey: input.apiKey ?? undefined,
       baseUrl: input.apiBaseUrl ?? undefined,
@@ -74,16 +79,16 @@ export class CodexAdapter implements AgentPlatformAdapter {
     })
 
     const sessionKey = adapterSessionKey(input.conversationId, input.agentId)
-    const previousThreadId = codexSessions.get(sessionKey)
+    const previousThreadId = input.disableSessionResume ? undefined : codexSessions.get(sessionKey)
     const threadOptions: ThreadOptions = {
       workingDirectory: input.workspacePath,
       skipGitRepoCheck: true,
-      model: input.modelId ?? DEFAULT_MODEL,
       sandboxMode,
       approvalPolicy,
-      networkAccessEnabled: false,
+      networkAccessEnabled: permissionMode === 'danger-full-access',
       webSearchMode: 'disabled',
     }
+    if (input.modelId) threadOptions.model = input.modelId
     const thread = previousThreadId
       ? codex.resumeThread(previousThreadId, threadOptions)
       : codex.startThread(threadOptions)
@@ -96,7 +101,7 @@ export class CodexAdapter implements AgentPlatformAdapter {
       const { events } = await thread.runStreamed(buildCodexInput(input), { signal })
       for await (const event of events) {
         if (event.type === 'thread.started') {
-          codexSessions.set(sessionKey, event.thread_id)
+          if (!input.disableSessionResume) codexSessions.set(sessionKey, event.thread_id)
           continue
         }
         if (event.type === 'turn.failed') {
@@ -114,7 +119,7 @@ export class CodexAdapter implements AgentPlatformAdapter {
           yield baseEvent({
             type: 'run.usage' as const,
             runId: input.runId,
-            usage: toRunUsage(event.usage, input.modelId ?? DEFAULT_MODEL),
+            usage: toRunUsage(event.usage, input.modelId ?? DEFAULT_MODEL_LABEL),
           })
           continue
         }
@@ -134,7 +139,7 @@ export class CodexAdapter implements AgentPlatformAdapter {
           if (event.item.server === 'agenthub' && event.item.tool === 'write_artifact') {
             const artifactId = parseArtifactIdFromCodexMcpResult(event.item.result)
             if (artifactId) {
-              const artifact = await loadArtifactRecord(artifactId)
+              const artifact = await input.loadArtifact?.(artifactId)
               if (artifact) {
                 yield baseEvent({
                   type: 'artifact.create' as const,
@@ -192,7 +197,12 @@ function buildCodexMcpEnv(
     AGENTHUB_CONVERSATION_ID: input.conversationId,
     AGENTHUB_AGENT_ID: input.agentId,
     AGENTHUB_RUN_ID: input.runId,
+    AGENTHUB_ALLOWED_TOOLS: buildAllowedMcpTools(input.toolNames),
   }
+}
+
+function buildAllowedMcpTools(toolNames: string[]): string {
+  return Array.from(new Set([...toolNames, 'report_task_result'])).join(',')
 }
 
 function getAgentHubInternalBaseUrl(): string {
@@ -201,24 +211,6 @@ function getAgentHubInternalBaseUrl(): string {
 
 function getCodexMcpBridgePath(): string {
   return path.join(/* turbopackIgnore: true */ process.cwd(), 'scripts', 'agenthub-codex-mcp.mjs')
-}
-
-async function loadArtifactRecord(artifactId: string): Promise<ArtifactRecord | null> {
-  const row = await db.query.artifacts.findFirst({
-    where: eq(schema.artifacts.id, artifactId),
-  })
-  if (!row) return null
-  return {
-    id: row.id,
-    conversationId: row.conversationId,
-    type: row.type,
-    title: row.title,
-    content: row.content,
-    version: row.version,
-    parentArtifactId: row.parentArtifactId ?? undefined,
-    createdByAgentId: row.createdByAgentId,
-    createdAt: row.createdAt,
-  }
 }
 
 function normalizeCodexError(err: unknown): Error {
@@ -507,33 +499,6 @@ function parseCodexMcpJsonResult(result: unknown): unknown {
     }
   }
   return null
-}
-
-function hasArtifactId(value: unknown): value is { artifactId: string } {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'artifactId' in value &&
-    typeof (value as { artifactId: unknown }).artifactId === 'string'
-  )
-}
-
-function isDeployStatusRecord(value: unknown): value is DeployStatusRecord {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    'id' in value &&
-    typeof (value as { id: unknown }).id === 'string' &&
-    'artifactId' in value &&
-    typeof (value as { artifactId: unknown }).artifactId === 'string' &&
-    'previewPath' in value &&
-    typeof (value as { previewPath: unknown }).previewPath === 'string' &&
-    'status' in value &&
-    ((value as { status: unknown }).status === 'ready' ||
-      (value as { status: unknown }).status === 'failed') &&
-    'createdAt' in value &&
-    typeof (value as { createdAt: unknown }).createdAt === 'number'
-  )
 }
 
 function safeToolSegment(value: string): string {
